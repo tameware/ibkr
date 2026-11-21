@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import datetime
 import math
 import sys
 import threading
@@ -10,6 +11,7 @@ import time
 from dataclasses import dataclass
 from collections import deque
 from typing import Any, Deque, Dict, FrozenSet, List, Literal, Optional, Tuple, Union
+from zoneinfo import ZoneInfo
 
 from ibapi.common import TickerId
 from ibapi.order import Order
@@ -124,6 +126,34 @@ class QuotePipelineInvalidPair:
     after_compute: bool
     buy_px: Optional[float]
     sell_px: Optional[float]
+
+
+def _parse_buy_pause_after_loss(raw: Any) -> Tuple[str, float]:
+    """``buy_pause_after_loss`` -> ``(mode, seconds)``.
+
+    ``"session"`` pauses for the rest of the market-timezone day; a positive
+    number pauses that many seconds; ``0`` / ``None`` / ``"off"`` disables.
+    """
+    if raw is None:
+        return "off", 0.0
+    if isinstance(raw, str):
+        word = raw.strip().lower()
+        if word in ("", "off", "0", "none"):
+            return "off", 0.0
+        if word == "session":
+            return "session", 0.0
+        try:
+            raw = float(word)
+        except ValueError as exc:
+            raise ValueError(
+                "buy_pause_after_loss must be 'session', a number of seconds, or 0"
+            ) from exc
+    seconds = float(raw)
+    if seconds < 0:
+        raise ValueError("buy_pause_after_loss seconds must be >= 0")
+    if seconds == 0:
+        return "off", 0.0
+    return "seconds", seconds
 
 
 class MarketMaker(ContractResolutionMixin, IbkrBotApp):
@@ -247,6 +277,17 @@ class MarketMaker(ContractResolutionMixin, IbkrBotApp):
         if self.buy_raise_confirm_seconds < 0:
             raise ValueError("buy_raise_confirm_seconds must be >= 0")
         self._bid_history: Deque[Tuple[float, float]] = deque(maxlen=4096)
+        # Buy pause after a losing round trip: a realized loss is evidence the
+        # day is going against us; do not re-enter for the rest of the session
+        # ("session"), for N seconds (number), or never pause (0 / "off").
+        self.buy_pause_after_loss_mode, self.buy_pause_after_loss_seconds = (
+            _parse_buy_pause_after_loss(config.get("buy_pause_after_loss"))
+        )
+        self._market_tz = ZoneInfo(str(config["market_timezone"]))
+        self._buy_pause_until_ts = 0.0
+        self._buy_pause_day: Optional[datetime.date] = None
+        self._buy_pause_announced = False
+        self._cycle_realized_pnl = 0.0  # realized P&L since the position was last flat
 
         self.target_conid: Optional[int] = None
         self.open_orders_snapshot_done = False
@@ -615,10 +656,75 @@ class MarketMaker(ContractResolutionMixin, IbkrBotApp):
         )
         return buy_qty, capped
 
+    def _market_day(self, now: float) -> datetime.date:
+        return datetime.datetime.fromtimestamp(float(now), tz=self._market_tz).date()
+
+    def _start_buy_pause(self, *, now: float) -> None:
+        """Begin the post-loss buy pause per ``buy_pause_after_loss_mode``."""
+        mode = self.buy_pause_after_loss_mode
+        if mode == "session":
+            self._buy_pause_day = self._market_day(now)
+            until = "rest of session"
+        elif mode == "seconds":
+            self._buy_pause_until_ts = float(now) + float(self.buy_pause_after_loss_seconds)
+            until = f"{self.buy_pause_after_loss_seconds:.0f}s"
+        else:
+            return
+        self._buy_pause_announced = False
+        self.logger.info(
+            "Buy pause started after losing round trip (%s) [%s]",
+            until,
+            self._format_nbbo_for_log(),
+        )
+
+    def _buy_paused(self, *, now: float) -> bool:
+        mode = self.buy_pause_after_loss_mode
+        if mode == "session":
+            return (
+                self._buy_pause_day is not None
+                and self._market_day(now) == self._buy_pause_day
+            )
+        if mode == "seconds":
+            return float(now) < self._buy_pause_until_ts
+        return False
+
+    def _note_fill_for_loss_pause(
+        self, side: str, pnl_delta: float, position_after: int, *, now: float
+    ) -> None:
+        """Track realized P&L per position cycle; pause buys when a cycle closes at a loss.
+
+        Caller holds ``self.lock``.
+        """
+        if side == "BUY":
+            return
+        self._cycle_realized_pnl += float(pnl_delta)
+        if int(position_after) > 0:
+            return
+        if self._cycle_realized_pnl < -1e-9:
+            self._start_buy_pause(now=now)
+        self._cycle_realized_pnl = 0.0
+
+    def _gate_buy_on_loss_pause(
+        self, buy_qty: int, buy_px: Optional[float], *, now: float
+    ) -> Tuple[int, Optional[float]]:
+        """No buys while paused after a losing round trip (a working buy is cancelled)."""
+        if buy_px is None or buy_qty <= 0:
+            return buy_qty, buy_px
+        if not self._buy_paused(now=now):
+            return buy_qty, buy_px
+        if not self._buy_pause_announced:
+            self._buy_pause_announced = True
+            self.logger.info(
+                "Buy held: paused after losing round trip [%s]",
+                self._format_nbbo_for_log(),
+            )
+        return 0, None
+
     def _gate_buy(
         self, buy_qty: int, buy_px: Optional[float], *, now: float
     ) -> Tuple[int, Optional[float]]:
-        """All pre-placement buy gates: NBBO freshness, then bid persistence."""
+        """All pre-placement buy gates: loss pause, NBBO freshness, bid persistence."""
+        buy_qty, buy_px = self._gate_buy_on_loss_pause(buy_qty, buy_px, now=now)
         buy_qty, buy_px = self._gate_buy_on_nbbo_freshness(buy_qty, buy_px, now=now)
         return self._cap_buy_raise_to_confirmed_bid(buy_qty, buy_px, now=now)
 
@@ -1112,6 +1218,7 @@ class MarketMaker(ContractResolutionMixin, IbkrBotApp):
         with self.lock:
             self.gross_shares_traded += shares
             self.volume.record_fill(side, shares)
+            pnl_before = self.realized_pnl
 
             if self.ignore_ledger:
                 self._apply_fill_to_trading_position(side, shares, px)
@@ -1134,6 +1241,13 @@ class MarketMaker(ContractResolutionMixin, IbkrBotApp):
                         clamp_qty_nonneg=True,
                     )
                     self.ledger.save()
+
+            self._note_fill_for_loss_pause(
+                side,
+                self.realized_pnl - pnl_before,
+                self.position_size,
+                now=time.time(),
+            )
 
         self.logger.info(
             "Fill %s %s @ %.4f pos=%s gross=%s pnl=%.2f",

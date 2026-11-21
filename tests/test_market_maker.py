@@ -331,6 +331,162 @@ class TestMarketMakerCore(unittest.TestCase):
         self.mm._note_nbbo_ok(ts - 1.0)
         self.mm._note_nbbo_ok(ts)
 
+    # --- buy pause after a losing sell -----------------------------------------
+
+    def _fill_contract(self):
+        c = MockContract()
+        c.symbol = "FDX"
+        c.secType = "STK"
+        c.currency = "USD"
+        c.primaryExchange = "NYSE"
+        return c
+
+    def _execution(self, side: str, shares: int, px: float, exec_id: str):
+        e = MagicMock()
+        e.side = side
+        e.shares = shares
+        e.price = px
+        e.execId = exec_id
+        e.clientId = self.mm.client_id
+        return e
+
+    # 2026-11-18 15:00 New York == 20:00 UTC
+    _NY_WED_15 = datetime.datetime(2026, 11, 18, 15, 0, tzinfo=ZoneInfo("America/New_York")).timestamp()
+    _NY_THU_10 = datetime.datetime(2026, 11, 19, 10, 0, tzinfo=ZoneInfo("America/New_York")).timestamp()
+
+    def test_buy_pause_after_loss_config_parsing(self):
+        self.assertEqual(self.mm.buy_pause_after_loss_mode, "off")
+        mm = MarketMaker({**self.base_config, "buy_pause_after_loss": "session"})
+        self.assertEqual(mm.buy_pause_after_loss_mode, "session")
+        mm = MarketMaker({**self.base_config, "buy_pause_after_loss": 300})
+        self.assertEqual(mm.buy_pause_after_loss_mode, "seconds")
+        self.assertAlmostEqual(mm.buy_pause_after_loss_seconds, 300.0)
+        mm = MarketMaker({**self.base_config, "buy_pause_after_loss": 0})
+        self.assertEqual(mm.buy_pause_after_loss_mode, "off")
+        mm = MarketMaker({**self.base_config, "buy_pause_after_loss": "off"})
+        self.assertEqual(mm.buy_pause_after_loss_mode, "off")
+        with self.assertRaises(ValueError):
+            MarketMaker({**self.base_config, "buy_pause_after_loss": -5})
+        with self.assertRaises(ValueError):
+            MarketMaker({**self.base_config, "buy_pause_after_loss": "tomorrow"})
+
+    def test_buy_pause_seconds_mode_expires(self):
+        self.mm.buy_pause_after_loss_mode = "seconds"
+        self.mm.buy_pause_after_loss_seconds = 600.0
+        self.assertFalse(self.mm._buy_paused(now=1000.0))
+        self.mm._start_buy_pause(now=1000.0)
+        self.assertTrue(self.mm._buy_paused(now=1000.0))
+        self.assertTrue(self.mm._buy_paused(now=1599.0))
+        self.assertFalse(self.mm._buy_paused(now=1600.0))
+
+    def test_buy_pause_session_mode_lasts_until_next_market_day(self):
+        self.mm.buy_pause_after_loss_mode = "session"
+        self.mm._start_buy_pause(now=self._NY_WED_15)
+        self.assertTrue(self.mm._buy_paused(now=self._NY_WED_15))
+        # 19:59 New York, same day: still paused.
+        self.assertTrue(self.mm._buy_paused(now=self._NY_WED_15 + 4 * 3600 + 59 * 60))
+        self.assertFalse(self.mm._buy_paused(now=self._NY_THU_10))
+
+    def test_buy_pause_off_mode_never_pauses(self):
+        self.mm.buy_pause_after_loss_mode = "off"
+        self.mm._start_buy_pause(now=1000.0)
+        self.assertFalse(self.mm._buy_paused(now=1000.0))
+
+    def test_losing_sell_fill_starts_buy_pause(self):
+        self.mm.buy_pause_after_loss_mode = "session"
+        self.mm.maybe_manage_quotes = Mock()
+        self._seed_pos(100, avg_cost=100.0)
+        with patch("market_maker.time.time", return_value=self._NY_WED_15):
+            self.mm.execDetails(
+                0, self._fill_contract(), self._execution("SLD", 100, 99.00, "l-1")
+            )
+        self.assertTrue(self.mm._buy_paused(now=self._NY_WED_15))
+
+    def test_profitable_sell_fill_does_not_start_buy_pause(self):
+        self.mm.buy_pause_after_loss_mode = "session"
+        self.mm.maybe_manage_quotes = Mock()
+        self._seed_pos(100, avg_cost=100.0)
+        with patch("market_maker.time.time", return_value=self._NY_WED_15):
+            self.mm.execDetails(
+                0, self._fill_contract(), self._execution("SLD", 100, 101.00, "p-1")
+            )
+        self.assertFalse(self.mm._buy_paused(now=self._NY_WED_15))
+
+    def test_partial_losing_sell_starts_pause_only_when_flat(self):
+        """A loss is a closed round trip; a partial sell below cost while
+        still long leaves the rest to the sell side."""
+        self.mm.buy_pause_after_loss_mode = "session"
+        self.mm.maybe_manage_quotes = Mock()
+        self._seed_pos(100, avg_cost=100.0)
+        with patch("market_maker.time.time", return_value=self._NY_WED_15):
+            self.mm.execDetails(
+                0, self._fill_contract(), self._execution("SLD", 40, 99.00, "q-1")
+            )
+            self.assertFalse(self.mm._buy_paused(now=self._NY_WED_15))
+            self.mm.execDetails(
+                0, self._fill_contract(), self._execution("SLD", 60, 99.00, "q-2")
+            )
+        self.assertTrue(self.mm._buy_paused(now=self._NY_WED_15))
+
+    def test_buy_fill_does_not_start_buy_pause(self):
+        self.mm.buy_pause_after_loss_mode = "session"
+        self.mm.maybe_manage_quotes = Mock()
+        self._seed_pos(0, avg_cost=0.0)
+        with patch("market_maker.time.time", return_value=self._NY_WED_15):
+            self.mm.execDetails(
+                0, self._fill_contract(), self._execution("BOT", 100, 99.00, "b-1")
+            )
+        self.assertFalse(self.mm._buy_paused(now=self._NY_WED_15))
+
+    def test_loss_pause_gate_suppresses_buy_while_paused(self):
+        self.mm.buy_pause_after_loss_mode = "seconds"
+        self.mm.buy_pause_after_loss_seconds = 600.0
+        self.mm._start_buy_pause(now=1000.0)
+        self.assertEqual(
+            self.mm._gate_buy_on_loss_pause(100, 100.00, now=1100.0), (0, None)
+        )
+        self.assertEqual(
+            self.mm._gate_buy_on_loss_pause(100, 100.00, now=1700.0), (100, 100.00)
+        )
+        self.assertEqual(self.mm._gate_buy_on_loss_pause(0, None, now=1100.0), (0, None))
+
+    def test_quote_cycle_cancels_working_buy_after_losing_sell_and_resumes_next_day(self):
+        self.mm.buy_pause_after_loss_mode = "session"
+        self.mm.isConnected = Mock(return_value=True)
+        self.mm.serverVersion = Mock(return_value=157)
+        self.mm.connected_flag = True
+        self.mm.open_orders_snapshot_done = True
+        self.mm.next_order_id = 800
+        self._seed_pos(100, avg_cost=100.0)
+        self.mm.quote.bid = 99.00
+        self.mm.quote.ask = 99.60
+        self.mm.quote.bid_size = 100
+        self.mm.quote.ask_size = 100
+        self.mm.quote.last_update_ts = self._NY_WED_15
+        self._sync_paired_nbbo_from_quote()
+        self.mm.buy_order = LiveOrder(
+            order_id=41, side="BUY", price=98.90, qty=100, status="Submitted"
+        )
+
+        with patch("market_maker.time.time", return_value=self._NY_WED_15):
+            self.mm.execDetails(
+                0, self._fill_contract(), self._execution("SLD", 100, 99.00, "c-1")
+            )
+
+        cancelled = [c.args[0] for c in self.mm.cancelOrder.call_args_list]
+        self.assertIn(41, cancelled)
+        buys = [c for c in self.mm.placeOrder.call_args_list if c[0][2].action == "BUY"]
+        self.assertEqual(buys, [])
+
+        # Next market day: buying resumes.
+        self.mm.buy_order = None
+        self.mm.quote.last_update_ts = self._NY_THU_10
+        self._sync_paired_nbbo_from_quote()
+        with patch("market_maker.time.time", return_value=self._NY_THU_10):
+            self.mm.maybe_manage_quotes(force=True)
+        buys = [c for c in self.mm.placeOrder.call_args_list if c[0][2].action == "BUY"]
+        self.assertEqual(len(buys), 1)
+
     # --- buy raise confirmation (bid persistence) -----------------------------
 
     def _note_bid(self, ts: float, bid: float) -> None:

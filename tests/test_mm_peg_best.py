@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
 
-from tests.ibapi_mocks import install_ibapi_mocks
+from tests.ibapi_mocks import MockContract, install_ibapi_mocks
 from tests.ledger_test_helpers import init_test_ledgers_dir
 
 install_ibapi_mocks(ticktype=False, order_cancel=True, peg_best_constants=True)
@@ -378,6 +378,31 @@ class TestMmPegBest(unittest.TestCase):
         with patch("market_maker.time.time", return_value=ts + 15):
             self.bot.maybe_manage_quotes(force=True)
         self.assertEqual(len(self._buy_calls()), 1)
+
+    def test_losing_peg_sell_pauses_buys_for_the_session(self):
+        ts = 3_000_000.0
+        self.bot.buy_pause_after_loss_mode = "session"
+        self.bot.isConnected = Mock(return_value=True)
+        self.bot.serverVersion = Mock(return_value=157)
+        self._seed_pos(100, avg_cost=48.50)
+        self._set_nbbo(bid=48.0, ask=48.40, ts=ts)
+
+        contract = MockContract()
+        contract.symbol, contract.secType, contract.currency = "OZ", "STK", "USD"
+        contract.primaryExchange = "AMEX"
+        execution = MagicMock()
+        execution.side, execution.shares, execution.price = "SLD", 100, 48.20
+        execution.execId, execution.clientId = "peg-loss-1", self.bot.client_id
+        with patch("market_maker.time.time", return_value=ts):
+            self.bot.execDetails(0, contract, execution)
+
+        self.assertEqual(self.bot.position_size, 0)
+        self.assertEqual(len(self._buy_calls()), 0)
+        self.assertIsNone(self.bot.buy_order)
+
+        with patch("market_maker.time.time", return_value=ts + 600):
+            self.bot.maybe_manage_quotes(force=True)
+        self.assertEqual(len(self._buy_calls()), 0)
 
     def test_buy_does_not_follow_bid_spike_until_it_holds(self):
         """Bid held at 48.00, then steps to 48.20: the working buy stays put
