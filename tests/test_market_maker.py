@@ -331,6 +331,161 @@ class TestMarketMakerCore(unittest.TestCase):
         self.mm._note_nbbo_ok(ts - 1.0)
         self.mm._note_nbbo_ok(ts)
 
+    # --- buy gate on recent move (step aside when the stock is moving) --------
+
+    def _note_mid(self, ts: float, mid: float, spread: float = 0.40) -> None:
+        self.mm.quote.bid = round(mid - spread / 2, 2)
+        self.mm.quote.ask = round(mid + spread / 2, 2)
+        self.mm._note_nbbo_ok(ts)
+
+    def test_buy_move_gate_config_defaults_and_overrides(self):
+        self.assertAlmostEqual(self.mm.buy_max_move_pct, 0.0)
+        self.assertAlmostEqual(self.mm.buy_move_window_seconds, 3600.0)
+        mm = MarketMaker(
+            {**self.base_config, "buy_max_move_pct": 1.5,
+             "buy_move_window_seconds": 1800}
+        )
+        self.assertAlmostEqual(mm.buy_max_move_pct, 1.5)
+        self.assertAlmostEqual(mm.buy_move_window_seconds, 1800.0)
+        with self.assertRaises(ValueError):
+            MarketMaker({**self.base_config, "buy_max_move_pct": -1})
+        with self.assertRaises(ValueError):
+            MarketMaker({**self.base_config, "buy_move_window_seconds": 0})
+
+    def test_recent_move_pct_is_none_without_history_spanning_window(self):
+        self.mm.buy_move_window_seconds = 3600.0
+        self.mm._mid_history.clear()
+        self._note_mid(1000.0, 100.0)
+        self._note_mid(3000.0, 102.0)
+        self.assertIsNone(self.mm._recent_move_pct(now=4000.0))
+
+    def test_recent_move_pct_compares_to_latest_mid_at_or_before_window_start(self):
+        self.mm.buy_move_window_seconds = 3600.0
+        self.mm._mid_history.clear()
+        self._note_mid(0.0, 90.0)        # older; superseded
+        self._note_mid(400.0, 100.0)     # latest at/before window start (t=400)
+        self._note_mid(401.0, 95.0)      # inside the window; ignored for reference
+        self._note_mid(3900.0, 102.0)    # current
+        self.assertAlmostEqual(self.mm._recent_move_pct(now=4000.0), 2.0)
+
+    def test_recent_move_pct_is_signed(self):
+        self.mm.buy_move_window_seconds = 3600.0
+        self.mm._mid_history.clear()
+        self._note_mid(0.0, 100.0)
+        self._note_mid(3900.0, 97.0)
+        self.assertAlmostEqual(self.mm._recent_move_pct(now=4000.0), -3.0)
+
+    def _arm_move_gate(self, then_mid: float, now_mid: float) -> None:
+        self.mm.buy_max_move_pct = 1.5
+        self.mm.buy_move_window_seconds = 3600.0
+        self.mm._mid_history.clear()
+        self._note_mid(0.0, then_mid)
+        self._note_mid(3900.0, now_mid)
+
+    def test_move_gate_passes_when_move_within_limit(self):
+        self._arm_move_gate(100.0, 101.0)
+        self.assertEqual(
+            self.mm._gate_buy_on_recent_move(100, 100.80, now=4000.0), (100, 100.80)
+        )
+
+    def test_move_gate_blocks_buy_after_rally(self):
+        self._arm_move_gate(100.0, 102.0)
+        self.assertEqual(
+            self.mm._gate_buy_on_recent_move(100, 101.80, now=4000.0), (0, None)
+        )
+
+    def test_move_gate_blocks_buy_during_slide(self):
+        self._arm_move_gate(100.0, 98.0)
+        self.assertEqual(
+            self.mm._gate_buy_on_recent_move(100, 97.80, now=4000.0), (0, None)
+        )
+
+    def test_move_gate_pulls_a_working_buy_when_market_starts_moving(self):
+        self._arm_move_gate(100.0, 102.0)
+        self.mm.buy_order = LiveOrder(
+            order_id=9, side="BUY", price=100.00, qty=100, status="Submitted"
+        )
+        self.assertEqual(
+            self.mm._gate_buy_on_recent_move(100, 100.00, now=4000.0), (0, None)
+        )
+
+    def test_move_gate_passes_when_disabled_or_history_short(self):
+        self._arm_move_gate(100.0, 102.0)
+        self.mm.buy_max_move_pct = 0.0
+        self.assertEqual(
+            self.mm._gate_buy_on_recent_move(100, 101.80, now=4000.0), (100, 101.80)
+        )
+        self.mm.buy_max_move_pct = 1.5
+        self.mm._mid_history.clear()
+        self._note_mid(3900.0, 102.0)
+        self.assertEqual(
+            self.mm._gate_buy_on_recent_move(100, 101.80, now=4000.0), (100, 101.80)
+        )
+
+    def test_move_gate_passes_through_cancel_requests(self):
+        self._arm_move_gate(100.0, 102.0)
+        self.assertEqual(
+            self.mm._gate_buy_on_recent_move(0, None, now=4000.0), (0, None)
+        )
+
+    def test_move_gate_logs_once_per_episode(self):
+        self._arm_move_gate(100.0, 102.0)
+        self.mm._gate_buy_on_recent_move(100, 101.80, now=4000.0)
+        self.mm._gate_buy_on_recent_move(100, 101.80, now=4010.0)
+        held = [
+            c for c in self.mm.logger.info.call_args_list
+            if c.args and "Buy held: mid moved" in str(c.args[0])
+        ]
+        self.assertEqual(len(held), 1)
+        # Episode ends when the gate passes; next block logs again.
+        self._note_mid(7000.0, 102.0)
+        self.mm._gate_buy_on_recent_move(100, 101.80, now=7600.0)
+        self._note_mid(7700.0, 104.0)
+        self.mm._gate_buy_on_recent_move(100, 103.80, now=7700.0)
+        held = [
+            c for c in self.mm.logger.info.call_args_list
+            if c.args and "Buy held: mid moved" in str(c.args[0])
+        ]
+        self.assertEqual(len(held), 2)
+
+    def test_quote_cycle_does_not_buy_at_top_of_rally_until_it_settles(self):
+        """2026-11-27: bid ran +6% over three hours; the bot joined at the
+        high and the PEG sell was lifted at a lower mid 19 minutes later."""
+        ts = 1_000_000.0
+        self.mm.buy_max_move_pct = 1.5
+        self.mm.buy_move_window_seconds = 3600.0
+        self._seed_pos(0, avg_cost=0.0)
+        self.mm.next_order_id = 900
+        self.mm.isConnected = Mock(return_value=True)
+        self.mm.serverVersion = Mock(return_value=157)
+        self.mm.connected_flag = True
+        self.mm.open_orders_snapshot_done = True
+        self.mm.quote.bid_size = 100
+        self.mm.quote.ask_size = 100
+        progress = patch("market_maker.session_progress_fraction", return_value=0.0)
+        progress.start()
+        self.addCleanup(progress.stop)
+        # Flat at 100 for over an hour, then a 3% rally held for 10 minutes.
+        for dt in (-4000.0, -3700.0, -200.0, 0.0):
+            with patch("market_maker.time.time", return_value=ts + dt):
+                self.mm._on_coalesced_nbbo(99.80, 100.20)
+        for dt in (300.0, 600.0, 900.0):
+            with patch("market_maker.time.time", return_value=ts + dt):
+                self.mm._on_coalesced_nbbo(102.80, 103.20)
+        with patch("market_maker.time.time", return_value=ts + 901):
+            self.mm.maybe_manage_quotes(force=True)
+        buys = [c for c in self.mm.placeOrder.call_args_list if c[0][2].action == "BUY"]
+        self.assertEqual(buys, [])
+
+        # Still 103 an hour later: the move is out of the window; buy goes out.
+        for dt in (4200.0, 4400.0, 4500.0):
+            with patch("market_maker.time.time", return_value=ts + dt):
+                self.mm._on_coalesced_nbbo(102.80, 103.20)
+        with patch("market_maker.time.time", return_value=ts + 4501):
+            self.mm.maybe_manage_quotes(force=True)
+        buys = [c for c in self.mm.placeOrder.call_args_list if c[0][2].action == "BUY"]
+        self.assertEqual(len(buys), 1)
+
     # --- buy pause after a losing sell -----------------------------------------
 
     def _fill_contract(self):
@@ -634,6 +789,11 @@ class TestMarketMakerCore(unittest.TestCase):
         self.mm.open_orders_snapshot_done = True
         self.mm.quote.bid_size = 100
         self.mm.quote.ask_size = 100
+        # Pin pacing (on schedule -> join the bid) so prices do not depend on
+        # the wall clock.
+        progress = patch("market_maker.session_progress_fraction", return_value=0.0)
+        progress.start()
+        self.addCleanup(progress.stop)
         # Bid held at 100.00 for well over the window.
         for dt in (-300.0, -200.0, -10.0, 0.0):
             with patch("market_maker.time.time", return_value=ts + dt):

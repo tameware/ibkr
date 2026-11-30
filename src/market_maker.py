@@ -277,6 +277,19 @@ class MarketMaker(ContractResolutionMixin, IbkrBotApp):
         if self.buy_raise_confirm_seconds < 0:
             raise ValueError("buy_raise_confirm_seconds must be >= 0")
         self._bid_history: Deque[Tuple[float, float]] = deque(maxlen=4096)
+        # Step aside on the buy when the mid has moved more than this (percent,
+        # either direction) over the window. Joining the bid at the top of a
+        # rally or in the middle of a slide is where the losing fills come from.
+        self.buy_max_move_pct = float(config.get("buy_max_move_pct", 0.0))
+        if self.buy_max_move_pct < 0:
+            raise ValueError("buy_max_move_pct must be >= 0")
+        self.buy_move_window_seconds = float(
+            config.get("buy_move_window_seconds", 3600.0)
+        )
+        if self.buy_move_window_seconds <= 0:
+            raise ValueError("buy_move_window_seconds must be > 0")
+        self._mid_history: Deque[Tuple[float, float]] = deque(maxlen=8192)
+        self._move_gate_announced = False
         # Buy pause after a losing round trip: a realized loss is evidence the
         # day is going against us; do not re-enter for the rest of the session
         # ("session"), for N seconds (number), or never pause (0 / "off").
@@ -588,6 +601,46 @@ class MarketMaker(ContractResolutionMixin, IbkrBotApp):
         self._nbbo_ok_history.append(float(now))
         if self.quote.bid is not None:
             self._bid_history.append((float(now), float(self.quote.bid)))
+            if self.quote.ask is not None:
+                mid = (float(self.quote.bid) + float(self.quote.ask)) / 2.0
+                self._mid_history.append((float(now), mid))
+
+    def _recent_move_pct(self, *, now: float) -> Optional[float]:
+        """Signed percent change of the mid versus the latest mid at or before
+        ``now - buy_move_window_seconds``; ``None`` when history is shorter."""
+        cutoff = float(now) - float(self.buy_move_window_seconds)
+        then: Optional[float] = None
+        latest: Optional[float] = None
+        for ts, mid in self._mid_history:
+            if ts <= cutoff:
+                then = mid
+            latest = mid
+        if then is None or latest is None or then <= 0:
+            return None
+        return (latest - then) / then * 100.0
+
+    def _gate_buy_on_recent_move(
+        self, buy_qty: int, buy_px: Optional[float], *, now: float
+    ) -> Tuple[int, Optional[float]]:
+        """No buy (and pull a working one) while the mid has moved more than
+        ``buy_max_move_pct`` over the window."""
+        if buy_px is None or buy_qty <= 0 or self.buy_max_move_pct <= 0:
+            return buy_qty, buy_px
+        with self.lock:
+            move = self._recent_move_pct(now=now)
+        if move is None or abs(move) <= self.buy_max_move_pct:
+            self._move_gate_announced = False
+            return buy_qty, buy_px
+        if not self._move_gate_announced:
+            self._move_gate_announced = True
+            self.logger.info(
+                "Buy held: mid moved %+.2f%% in %.0fs (limit %.2f%%) [%s]",
+                move,
+                self.buy_move_window_seconds,
+                self.buy_max_move_pct,
+                self._format_nbbo_for_log(),
+            )
+        return 0, None
 
     def _confirmed_bid(self, *, now: float) -> Optional[float]:
         """Lowest bid seen over the raise-confirm window.
@@ -723,8 +776,9 @@ class MarketMaker(ContractResolutionMixin, IbkrBotApp):
     def _gate_buy(
         self, buy_qty: int, buy_px: Optional[float], *, now: float
     ) -> Tuple[int, Optional[float]]:
-        """All pre-placement buy gates: loss pause, NBBO freshness, bid persistence."""
+        """All pre-placement buy gates: loss pause, recent move, NBBO freshness, bid persistence."""
         buy_qty, buy_px = self._gate_buy_on_loss_pause(buy_qty, buy_px, now=now)
+        buy_qty, buy_px = self._gate_buy_on_recent_move(buy_qty, buy_px, now=now)
         buy_qty, buy_px = self._gate_buy_on_nbbo_freshness(buy_qty, buy_px, now=now)
         return self._cap_buy_raise_to_confirmed_bid(buy_qty, buy_px, now=now)
 
