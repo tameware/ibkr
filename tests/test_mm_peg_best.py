@@ -379,6 +379,23 @@ class TestMmPegBest(unittest.TestCase):
             self.bot.maybe_manage_quotes(force=True)
         self.assertEqual(len(self._buy_calls()), 1)
 
+    def test_wide_spread_holds_buy_but_still_places_peg_sell(self):
+        """2026-12-09: bid 32.41 / ask 33.49. A fill at bid+10c in that book
+        is someone unloading into an empty market; the PEG sell may rest."""
+        ts = 3_000_000.0
+        self.bot.buy_max_spread = 0.60
+        self._seed_pos(100, avg_cost=47.0)
+        self._set_nbbo(bid=47.00, ask=48.40, ts=ts)
+        self.bot.isConnected = Mock(return_value=True)
+        self.bot.serverVersion = Mock(return_value=157)
+
+        with patch("market_maker.time.time", return_value=ts):
+            self.bot.maybe_manage_quotes(force=True)
+
+        self.assertEqual(len(self._peg_calls()), 1)
+        self.assertEqual(len(self._buy_calls()), 0)
+        self.assertIsNone(self.bot.buy_order)
+
     def test_move_gate_holds_buy_but_still_places_peg_sell(self):
         ts = 3_000_000.0
         self.bot.buy_max_move_pct = 1.5

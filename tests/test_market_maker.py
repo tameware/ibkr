@@ -331,6 +331,156 @@ class TestMarketMakerCore(unittest.TestCase):
         self.mm._note_nbbo_ok(ts - 1.0)
         self.mm._note_nbbo_ok(ts)
 
+    # --- pre-close buy cancel ---------------------------------------------------
+
+    _NY_WED_1555 = datetime.datetime(2026, 11, 18, 15, 55, tzinfo=ZoneInfo("America/New_York")).timestamp()
+
+    def test_cancel_buys_before_close_config(self):
+        self.assertAlmostEqual(self.mm.cancel_buys_before_close_seconds, 0.0)
+        mm = MarketMaker({**self.base_config, "cancel_buys_before_close_seconds": 300})
+        self.assertAlmostEqual(mm.cancel_buys_before_close_seconds, 300.0)
+        with self.assertRaises(ValueError):
+            MarketMaker({**self.base_config, "cancel_buys_before_close_seconds": -1})
+
+    def test_seconds_until_close_uses_market_timezone(self):
+        self.assertAlmostEqual(self.mm._seconds_until_close(now=self._NY_WED_1555), 300.0)
+        self.assertAlmostEqual(self.mm._seconds_until_close(now=self._NY_WED_15), 3600.0)
+        self.assertLess(self.mm._seconds_until_close(now=self._NY_WED_15 + 2 * 3600), 0.0)
+
+    def test_in_pre_close_window_boundaries(self):
+        self.mm.cancel_buys_before_close_seconds = 300.0
+        self.assertFalse(self.mm._in_pre_close_window(now=self._NY_WED_1555 - 1.0))
+        self.assertTrue(self.mm._in_pre_close_window(now=self._NY_WED_1555))
+        self.assertTrue(self.mm._in_pre_close_window(now=self._NY_WED_1555 + 299.0))
+        # After the close the session logic owns cancellation; not "pre-close".
+        self.assertFalse(self.mm._in_pre_close_window(now=self._NY_WED_1555 + 301.0))
+        self.mm.cancel_buys_before_close_seconds = 0.0
+        self.assertFalse(self.mm._in_pre_close_window(now=self._NY_WED_1555))
+
+    def test_pre_close_gate_blocks_buys_in_window_only(self):
+        self.mm.cancel_buys_before_close_seconds = 300.0
+        self.assertEqual(
+            self.mm._gate_buy_on_pre_close(100, 100.0, now=self._NY_WED_1555 + 10), (0, None)
+        )
+        self.assertEqual(
+            self.mm._gate_buy_on_pre_close(100, 100.0, now=self._NY_WED_15), (100, 100.0)
+        )
+        self.assertEqual(
+            self.mm._gate_buy_on_pre_close(0, None, now=self._NY_WED_1555 + 10), (0, None)
+        )
+
+    def test_watchdog_cancels_working_buy_in_pre_close_window(self):
+        """2026-12-09: a buy resting at the bell was filled by the closing
+        auction in the same instant the session-end cancel went out."""
+        self.mm.cancel_buys_before_close_seconds = 300.0
+        self.mm.buy_order = LiveOrder(
+            order_id=927, side="BUY", price=32.51, qty=100, status="Submitted"
+        )
+        self.mm.sell_order = LiveOrder(
+            order_id=928, side="SELL", price=33.00, qty=100, status="Submitted"
+        )
+        self.mm.last_nbbo_ok_ts = self._NY_WED_1555
+        with patch("market_maker.regular_session_open", return_value=True), \
+                patch("market_maker.log_session_transition"), \
+                patch.object(self.mm, "maybe_watchdog_recover_market_data"), \
+                patch.object(self.mm, "place_or_replace_buy") as buy, \
+                patch.object(self.mm, "place_or_replace_sell") as sell:
+            self.mm._watchdog_tick(now=self._NY_WED_1555 + 5.0)
+        buy.assert_called_once_with(0, None)
+        sell.assert_not_called()
+
+    def test_watchdog_leaves_buy_alone_outside_pre_close_window(self):
+        self.mm.cancel_buys_before_close_seconds = 300.0
+        self.mm.buy_order = LiveOrder(
+            order_id=927, side="BUY", price=32.51, qty=100, status="Submitted"
+        )
+        self.mm.last_nbbo_ok_ts = self._NY_WED_15
+        with patch("market_maker.regular_session_open", return_value=True), \
+                patch("market_maker.log_session_transition"), \
+                patch.object(self.mm, "maybe_watchdog_recover_market_data"), \
+                patch.object(self.mm, "place_or_replace_buy") as buy:
+            self.mm._watchdog_tick(now=self._NY_WED_15)
+        buy.assert_not_called()
+
+    def test_watchdog_does_not_spam_cancel_when_no_buy_is_working(self):
+        self.mm.cancel_buys_before_close_seconds = 300.0
+        self.mm.buy_order = None
+        self.mm.last_nbbo_ok_ts = self._NY_WED_1555
+        with patch("market_maker.regular_session_open", return_value=True), \
+                patch("market_maker.log_session_transition"), \
+                patch.object(self.mm, "maybe_watchdog_recover_market_data"), \
+                patch.object(self.mm, "place_or_replace_buy") as buy:
+            self.mm._watchdog_tick(now=self._NY_WED_1555 + 5.0)
+        buy.assert_not_called()
+
+    # --- buy-side spread cap ---------------------------------------------------
+
+    def test_buy_max_spread_config(self):
+        self.assertAlmostEqual(self.mm.buy_max_spread, 0.0)
+        mm = MarketMaker({**self.base_config, "buy_max_spread": 0.60})
+        self.assertAlmostEqual(mm.buy_max_spread, 0.60)
+        with self.assertRaises(ValueError):
+            MarketMaker({**self.base_config, "buy_max_spread": -0.1})
+
+    def test_spread_gate_blocks_buy_when_spread_exceeds_cap(self):
+        self.mm.buy_max_spread = 0.60
+        self.mm.quote.bid, self.mm.quote.ask = 32.56, 34.00
+        self.assertEqual(self.mm._gate_buy_on_spread(100, 32.60, now=1.0), (0, None))
+
+    def test_spread_gate_pulls_working_buy_when_spread_widens(self):
+        self.mm.buy_max_spread = 0.60
+        self.mm.quote.bid, self.mm.quote.ask = 32.56, 34.00
+        self.mm.buy_order = LiveOrder(
+            order_id=5, side="BUY", price=32.40, qty=100, status="Submitted"
+        )
+        self.assertEqual(self.mm._gate_buy_on_spread(100, 32.40, now=1.0), (0, None))
+
+    def test_spread_gate_passes_at_or_below_cap_and_when_disabled(self):
+        self.mm.buy_max_spread = 0.60
+        self.mm.quote.bid, self.mm.quote.ask = 32.00, 32.60
+        self.assertEqual(self.mm._gate_buy_on_spread(100, 32.05, now=1.0), (100, 32.05))
+        self.mm.quote.bid, self.mm.quote.ask = 32.56, 34.00
+        self.mm.buy_max_spread = 0.0
+        self.assertEqual(self.mm._gate_buy_on_spread(100, 32.60, now=1.0), (100, 32.60))
+
+    def test_spread_gate_passes_through_cancel_requests(self):
+        self.mm.buy_max_spread = 0.60
+        self.mm.quote.bid, self.mm.quote.ask = 32.56, 34.00
+        self.assertEqual(self.mm._gate_buy_on_spread(0, None, now=1.0), (0, None))
+
+    def test_spread_gate_logs_once_per_episode(self):
+        self.mm.buy_max_spread = 0.60
+        self.mm.quote.bid, self.mm.quote.ask = 32.56, 34.00
+        self.mm._gate_buy_on_spread(100, 32.60, now=1.0)
+        self.mm._gate_buy_on_spread(100, 32.60, now=2.0)
+        self.mm.quote.bid, self.mm.quote.ask = 32.00, 32.40
+        self.mm._gate_buy_on_spread(100, 32.05, now=3.0)
+        self.mm.quote.bid, self.mm.quote.ask = 32.56, 34.00
+        self.mm._gate_buy_on_spread(100, 32.60, now=4.0)
+        held = [
+            c for c in self.mm.logger.info.call_args_list
+            if c.args and "Buy held: spread" in str(c.args[0])
+        ]
+        self.assertEqual(len(held), 2)
+
+    def test_move_gate_ignores_quotes_wider_than_buy_max_spread(self):
+        """Overnight junk quotes (13.07 / 38.45) must not count as a move."""
+        self.mm.buy_max_spread = 0.60
+        self.mm.buy_move_window_seconds = 3600.0
+        self.mm._mid_history.clear()
+        self._note_mid(0.0, 32.0, spread=0.40)
+        self._note_mid(100.0, 25.76, spread=25.38)  # 13.07 / 38.45
+        self._note_mid(3900.0, 32.2, spread=0.40)
+        self.assertAlmostEqual(self.mm._recent_move_pct(now=4000.0), 0.625)
+
+    def test_move_gate_counts_all_quotes_when_spread_cap_disabled(self):
+        self.mm.buy_max_spread = 0.0
+        self.mm.buy_move_window_seconds = 3600.0
+        self.mm._mid_history.clear()
+        self._note_mid(0.0, 25.76, spread=25.38)
+        self._note_mid(3900.0, 32.2, spread=0.40)
+        self.assertAlmostEqual(self.mm._recent_move_pct(now=4000.0), 25.0)
+
     # --- buy gate on recent move (step aside when the stock is moving) --------
 
     def _note_mid(self, ts: float, mid: float, spread: float = 0.40) -> None:

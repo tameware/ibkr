@@ -290,6 +290,21 @@ class MarketMaker(ContractResolutionMixin, IbkrBotApp):
             raise ValueError("buy_move_window_seconds must be > 0")
         self._mid_history: Deque[Tuple[float, float]] = deque(maxlen=8192)
         self._move_gate_announced = False
+        # Buy-side spread cap: no buy while ask - bid exceeds this. A fill at
+        # the bid of a wide, empty book is someone unloading into it. Quotes
+        # wider than the cap are also kept out of the move-gate history.
+        self.buy_max_spread = float(config.get("buy_max_spread", 0.0))
+        if self.buy_max_spread < 0:
+            raise ValueError("buy_max_spread must be >= 0")
+        self._spread_gate_announced = False
+        # Cancel working buys this long before the regular close: a DAY limit
+        # resting at the bell is filled by the closing auction.
+        self.cancel_buys_before_close_seconds = float(
+            config.get("cancel_buys_before_close_seconds", 0.0)
+        )
+        if self.cancel_buys_before_close_seconds < 0:
+            raise ValueError("cancel_buys_before_close_seconds must be >= 0")
+        self._pre_close_cancel_announced = False
         # Buy pause after a losing round trip: a realized loss is evidence the
         # day is going against us; do not re-enter for the rest of the session
         # ("session"), for N seconds (number), or never pause (0 / "off").
@@ -601,9 +616,73 @@ class MarketMaker(ContractResolutionMixin, IbkrBotApp):
         self._nbbo_ok_history.append(float(now))
         if self.quote.bid is not None:
             self._bid_history.append((float(now), float(self.quote.bid)))
-            if self.quote.ask is not None:
+            if self.quote.ask is not None and self._spread_ok_for_buy(
+                float(self.quote.bid), float(self.quote.ask)
+            ):
                 mid = (float(self.quote.bid) + float(self.quote.ask)) / 2.0
                 self._mid_history.append((float(now), mid))
+
+    def _spread_ok_for_buy(self, bid: float, ask: float) -> bool:
+        return self.buy_max_spread <= 0 or (ask - bid) <= self.buy_max_spread + 1e-9
+
+    def _gate_buy_on_spread(
+        self, buy_qty: int, buy_px: Optional[float], *, now: float
+    ) -> Tuple[int, Optional[float]]:
+        """No buy (and pull a working one) while the spread exceeds ``buy_max_spread``."""
+        if buy_px is None or buy_qty <= 0 or self.buy_max_spread <= 0:
+            return buy_qty, buy_px
+        with self.lock:
+            bid, ask = self.quote.bid, self.quote.ask
+        if bid is None or ask is None or self._spread_ok_for_buy(float(bid), float(ask)):
+            self._spread_gate_announced = False
+            return buy_qty, buy_px
+        if not self._spread_gate_announced:
+            self._spread_gate_announced = True
+            self.logger.info(
+                "Buy held: spread %.2f exceeds buy_max_spread %.2f [%s]",
+                float(ask) - float(bid),
+                self.buy_max_spread,
+                self._format_nbbo_for_log(),
+            )
+        return 0, None
+
+    def _seconds_until_close(self, *, now: float) -> float:
+        """Seconds until ``market_close_hour`` today in the market timezone (negative after)."""
+        local = datetime.datetime.fromtimestamp(float(now), tz=self._market_tz)
+        close = local.replace(
+            hour=int(self.config["market_close_hour"]), minute=0, second=0, microsecond=0
+        )
+        return (close - local).total_seconds()
+
+    def _in_pre_close_window(self, *, now: float) -> bool:
+        if self.cancel_buys_before_close_seconds <= 0:
+            return False
+        left = self._seconds_until_close(now=now)
+        return 0.0 <= left <= self.cancel_buys_before_close_seconds
+
+    def _gate_buy_on_pre_close(
+        self, buy_qty: int, buy_px: Optional[float], *, now: float
+    ) -> Tuple[int, Optional[float]]:
+        if buy_px is None or buy_qty <= 0 or not self._in_pre_close_window(now=now):
+            return buy_qty, buy_px
+        return 0, None
+
+    def _cancel_buy_before_close(self, *, now: float) -> None:
+        """Watchdog hook: pull a working buy inside the pre-close window."""
+        if not self._in_pre_close_window(now=now):
+            self._pre_close_cancel_announced = False
+            return
+        with self.lock:
+            working = self.buy_order is not None
+        if not working:
+            return
+        if not self._pre_close_cancel_announced:
+            self._pre_close_cancel_announced = True
+            self.logger.info(
+                "Cancelling working buy %.0fs before the close (closing auction would fill it)",
+                self._seconds_until_close(now=now),
+            )
+        self.place_or_replace_buy(0, None)
 
     def _recent_move_pct(self, *, now: float) -> Optional[float]:
         """Signed percent change of the mid versus the latest mid at or before
@@ -776,8 +855,11 @@ class MarketMaker(ContractResolutionMixin, IbkrBotApp):
     def _gate_buy(
         self, buy_qty: int, buy_px: Optional[float], *, now: float
     ) -> Tuple[int, Optional[float]]:
-        """All pre-placement buy gates: loss pause, recent move, NBBO freshness, bid persistence."""
+        """All pre-placement buy gates, cheapest first: pre-close, loss pause,
+        spread, recent move, NBBO freshness, bid persistence."""
+        buy_qty, buy_px = self._gate_buy_on_pre_close(buy_qty, buy_px, now=now)
         buy_qty, buy_px = self._gate_buy_on_loss_pause(buy_qty, buy_px, now=now)
+        buy_qty, buy_px = self._gate_buy_on_spread(buy_qty, buy_px, now=now)
         buy_qty, buy_px = self._gate_buy_on_recent_move(buy_qty, buy_px, now=now)
         buy_qty, buy_px = self._gate_buy_on_nbbo_freshness(buy_qty, buy_px, now=now)
         return self._cap_buy_raise_to_confirmed_bid(buy_qty, buy_px, now=now)
@@ -2042,6 +2124,7 @@ class MarketMaker(ContractResolutionMixin, IbkrBotApp):
         while the NBBO is merely quiet (thin names) flips venues every cycle.
         """
         self._poll_session_hours()
+        self._cancel_buy_before_close(now=now)
 
         with self.lock:
             bid = self.quote.bid
