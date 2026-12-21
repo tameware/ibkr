@@ -1065,6 +1065,13 @@ class TestMarketMakerCore(unittest.TestCase):
         self.assertAlmostEqual(params.inventory_skew_spreads_per_lot, 1.0)
         self.assertAlmostEqual(params.inventory_pull_lots, 2.0)
 
+    def test_quote_engine_params_carry_buy_improve_ticks_from_config(self):
+        self.assertEqual(self.mm._quote_engine_params().buy_improve_ticks, 0)
+        mm = MarketMaker({**self.base_config, "buy_improve_ticks": 2})
+        self.assertEqual(mm._quote_engine_params().buy_improve_ticks, 2)
+        with self.assertRaises(ValueError):
+            MarketMaker({**self.base_config, "buy_improve_ticks": -1})
+
     def test_market_maker_rejects_negative_inventory_skew_config(self):
         with self.assertRaises(ValueError):
             MarketMaker({**self.base_config, "inventory_pull_lots": -1})

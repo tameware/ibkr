@@ -363,6 +363,83 @@ class TestDecideQuotesInventorySkew(unittest.TestCase):
         self.assertIsNotNone(q.sell_px)
 
 
+class TestDecideQuotesBuyImproveTicks(unittest.TestCase):
+    """Step a tick or two ahead of the bid for queue priority; the
+    mid - required_edge cap pulls it back to the bid in tight books."""
+
+    # On schedule (bid baseline), flat, 2026-12-21 open: 28.77 / 29.66.
+    def _open(self, **overrides) -> QuoteInputs:
+        return _inputs(bid=28.77, ask=29.66, bought_today=200,
+                       session_progress=0.5, **overrides)
+
+    def test_off_by_default_joins_bid(self):
+        q = decide_quotes(_params(), self._open())
+        self.assertAlmostEqual(q.buy_px, 28.77)
+
+    def test_steps_two_ticks_ahead_of_bid(self):
+        q = decide_quotes(_params(buy_improve_ticks=2), self._open())
+        self.assertAlmostEqual(q.buy_px, 28.79)
+
+    def test_one_tick_step(self):
+        q = decide_quotes(_params(buy_improve_ticks=1), self._open())
+        self.assertAlmostEqual(q.buy_px, 28.78)
+
+    def test_tight_spread_falls_back_to_bid(self):
+        # 45.00 / 45.10: mid - edge = 45.05 - 0.04 = 45.01 -> one tick fits,
+        # two do not.
+        q = decide_quotes(
+            _params(buy_improve_ticks=2),
+            _inputs(bid=45.00, ask=45.10, bought_today=200, session_progress=0.5),
+        )
+        self.assertAlmostEqual(q.buy_px, 45.01)
+        q = decide_quotes(
+            _params(buy_improve_ticks=2),
+            _inputs(bid=45.00, ask=45.08, bought_today=200, session_progress=0.5),
+        )
+        self.assertAlmostEqual(q.buy_px, 45.00)
+
+    def test_urgency_step_wins_when_larger(self):
+        # Far behind with fractions (0,0,0.40): 0.356 > 0.02 -> 29.12.
+        q = decide_quotes(
+            _params(buy_spread_fractions=(0.0, 0.0, 0.40), buy_improve_ticks=2),
+            _inputs(bid=28.77, ask=29.66, bought_today=0, session_progress=0.5),
+        )
+        self.assertAlmostEqual(q.buy_px, 29.12)
+
+    def test_tick_step_wins_over_small_urgency_step(self):
+        # Far behind with fractions (0,0,0.10) on 45.00/45.10: 0.01 < 0.02.
+        q = decide_quotes(
+            _params(buy_spread_fractions=(0.0, 0.0, 0.10), buy_improve_ticks=2),
+            _inputs(bid=45.00, ask=45.30, bought_today=0, session_progress=0.5),
+        )
+        self.assertAlmostEqual(q.buy_px, 45.03)  # 0.10*0.30=0.03 > 0.02
+
+    def test_inventory_skew_still_applies_after_step(self):
+        # 28.79 - 1.0 lot * 0.89 = 27.90.
+        q = decide_quotes(
+            _params(buy_improve_ticks=2, inventory_skew_spreads_per_lot=1.0),
+            self._open(position=100),
+        )
+        self.assertAlmostEqual(q.buy_px, 27.90)
+
+    def test_step_does_not_change_sell_pricing(self):
+        base = decide_quotes(_params(), self._open(position=100, avg_cost=28.0))
+        imp = decide_quotes(
+            _params(buy_improve_ticks=2), self._open(position=100, avg_cost=28.0)
+        )
+        self.assertAlmostEqual(base.sell_px, imp.sell_px)
+
+    def test_from_config_and_validation(self):
+        self.assertEqual(QuoteParams.from_config({}).buy_improve_ticks, 0)
+        self.assertEqual(
+            QuoteParams.from_config({"buy_improve_ticks": 2}).buy_improve_ticks, 2
+        )
+        with self.assertRaises(ValueError):
+            QuoteParams.from_config({"buy_improve_ticks": -1})
+        with self.assertRaises(ValueError):
+            QuoteParams.from_config({"buy_improve_ticks": 1.5})
+
+
 class TestDecideQuotesSellPricing(unittest.TestCase):
     def test_on_schedule_joins_ask(self):
         q = decide_quotes(

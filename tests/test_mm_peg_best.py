@@ -379,6 +379,27 @@ class TestMmPegBest(unittest.TestCase):
             self.bot.maybe_manage_quotes(force=True)
         self.assertEqual(len(self._buy_calls()), 1)
 
+    def test_wide_spread_posts_buy_two_ticks_ahead_when_flat(self):
+        """2026-12-21 09:30 ET: 28.77 / 29.66. Step two ticks ahead of the
+        bid for queue priority instead of holding the buy."""
+        ts = 3_000_000.0
+        self.bot.buy_max_spread = 2.0
+        self.bot.buy_improve_ticks = 2
+        self.bot.buy_spread_fractions = (0.0, 0.0, 0.10)  # production pacing
+        self._seed_pos(0, avg_cost=0.0)
+        self._set_nbbo(bid=28.77, ask=29.66, ts=ts)
+        self.bot.isConnected = Mock(return_value=True)
+        self.bot.serverVersion = Mock(return_value=157)
+
+        with patch("market_maker.time.time", return_value=ts), patch(
+            "market_maker.session_progress_fraction", return_value=0.0
+        ):  # at the open: on pace, so the tick step governs
+            self.bot.maybe_manage_quotes(force=True)
+
+        buys = self._buy_calls()
+        self.assertEqual(len(buys), 1)
+        self.assertAlmostEqual(buys[0][0][2].lmtPrice, 28.79)
+
     def test_wide_spread_holds_buy_but_still_places_peg_sell(self):
         """2026-12-09: bid 32.41 / ask 33.49. A fill at bid+10c in that book
         is someone unloading into an empty market; the PEG sell may rest."""

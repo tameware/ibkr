@@ -144,6 +144,11 @@ class QuoteParams:
     inventory_skew_spreads_per_lot: float = 0.0
     # Pull the buy entirely once position >= this many lots (0 = never).
     inventory_pull_lots: float = 0.0
+    # Post the buy at least this many ticks above the bid for queue priority
+    # (still capped at mid - required_edge, so tight books fall back to
+    # joining the bid). A bid that merely joins ours is not re-stepped
+    # (see MarketMaker._never_improve_on_own_bid). 0 disables.
+    buy_improve_ticks: int = 0
 
     @classmethod
     def from_config(cls, config: Dict[str, Any]) -> "QuoteParams":
@@ -161,6 +166,7 @@ class QuoteParams:
             tick=float(config.get("min_tick", 0.01)),
             buy_spread_fractions=buy_spread_fractions_from_config(config),
             **inventory_skew_from_config(config),
+            buy_improve_ticks=buy_improve_ticks_from_config(config),
         )
 
     @property
@@ -232,10 +238,25 @@ def inventory_skew_from_config(config: Dict[str, Any]) -> Dict[str, float]:
     }
 
 
+def buy_improve_ticks_from_config(config: Dict[str, Any]) -> int:
+    """``buy_improve_ticks``: a non-negative whole number of ticks (default 0)."""
+    raw = config.get("buy_improve_ticks", 0)
+    value = float(raw)
+    if value < 0 or value != int(value):
+        raise ValueError("buy_improve_ticks must be a non-negative integer")
+    return int(value)
+
+
 def _buy_price(params: QuoteParams, inp: QuoteInputs, urgency: int) -> float:
     spread = inp.ask - inp.bid
     mid = (inp.bid + inp.ask) / 2.0
-    px = inp.bid + params.buy_spread_fractions[urgency] * spread
+    # Step above the bid by the urgency fraction or the priority ticks,
+    # whichever is larger.
+    step = max(
+        params.buy_spread_fractions[urgency] * spread,
+        params.buy_improve_ticks * params.tick,
+    )
+    px = inp.bid + step
     # Keep enough room that selling at avg_cost + required_edge stays near
     # the mid; on tight spreads fall back to joining the bid.
     px = min(px, mid - params.required_edge)
