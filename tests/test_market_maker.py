@@ -927,6 +927,51 @@ class TestMarketMakerCore(unittest.TestCase):
             (100, 100.25),
         )
 
+    def test_bid_history_ignores_quotes_wider_than_buy_max_spread(self):
+        """2026-12-15 16:00: one 28.51 bid against a 30.99 ask set the
+        confirmed bid to 28.51 and pushed the buy to 28.56 while the real bid
+        was 30.39. Junk quotes must not enter the raise-cap history."""
+        self.mm.buy_max_spread = 0.60
+        self.mm._bid_history.clear()
+        self.mm.quote.bid, self.mm.quote.ask = 30.40, 30.95
+        self.mm._note_nbbo_ok(900.0)
+        self.mm.quote.bid, self.mm.quote.ask = 28.51, 30.99   # junk
+        self.mm._note_nbbo_ok(1000.0)
+        self.mm.quote.bid, self.mm.quote.ask = 30.39, 30.97
+        self.mm._note_nbbo_ok(1010.0)
+        self.assertAlmostEqual(self.mm._confirmed_bid(now=1060.0), 30.39)
+
+    def test_bid_history_keeps_all_quotes_when_spread_cap_disabled(self):
+        self.mm.buy_max_spread = 0.0
+        self.mm._bid_history.clear()
+        self.mm.quote.bid, self.mm.quote.ask = 30.40, 30.95
+        self.mm._note_nbbo_ok(900.0)
+        self.mm.quote.bid, self.mm.quote.ask = 28.51, 30.99
+        self.mm._note_nbbo_ok(1000.0)
+        self.assertAlmostEqual(self.mm._confirmed_bid(now=1060.0), 28.51)
+
+    def test_raise_cap_logs_once_per_episode(self):
+        self.mm._bid_history.clear()
+        self._note_bid(900.0, 100.00)
+        self._note_bid(1000.0, 100.20)
+        self.mm.buy_order = None
+        for now in (1060.0, 1061.0, 1062.0):
+            self.mm._cap_buy_raise_to_confirmed_bid(100, 100.25, now=now)
+        capped = [
+            c for c in self.mm.logger.info.call_args_list
+            if c.args and "Buy raise capped" in str(c.args[0])
+        ]
+        self.assertEqual(len(capped), 1)
+        # Window elapses: passes (ends the episode). A new spike logs again.
+        self.mm._cap_buy_raise_to_confirmed_bid(100, 100.25, now=1200.0)
+        self._note_bid(1300.0, 100.50)
+        self.mm._cap_buy_raise_to_confirmed_bid(100, 100.55, now=1350.0)
+        capped = [
+            c for c in self.mm.logger.info.call_args_list
+            if c.args and "Buy raise capped" in str(c.args[0])
+        ]
+        self.assertEqual(len(capped), 2)
+
     def test_quote_cycle_does_not_chase_bid_spike_until_it_holds(self):
         """2026-10-29: bid stepped 34.56 -> 34.76 -> 35.01 in five minutes and
         the buy followed to 35.05; the bid was back at 34.76 a minute later."""

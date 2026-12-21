@@ -277,6 +277,7 @@ class MarketMaker(ContractResolutionMixin, IbkrBotApp):
         if self.buy_raise_confirm_seconds < 0:
             raise ValueError("buy_raise_confirm_seconds must be >= 0")
         self._bid_history: Deque[Tuple[float, float]] = deque(maxlen=4096)
+        self._raise_cap_announced = False
         # Step aside on the buy when the mid has moved more than this (percent,
         # either direction) over the window. Joining the bid at the top of a
         # rally or in the middle of a slide is where the losing fills come from.
@@ -614,13 +615,20 @@ class MarketMaker(ContractResolutionMixin, IbkrBotApp):
         """Record a valid NBBO update (caller holds ``self.lock`` or is single-threaded)."""
         self.last_nbbo_ok_ts = now
         self._nbbo_ok_history.append(float(now))
-        if self.quote.bid is not None:
-            self._bid_history.append((float(now), float(self.quote.bid)))
-            if self.quote.ask is not None and self._spread_ok_for_buy(
-                float(self.quote.bid), float(self.quote.ask)
-            ):
-                mid = (float(self.quote.bid) + float(self.quote.ask)) / 2.0
-                self._mid_history.append((float(now), mid))
+        bid, ask = self.quote.bid, self.quote.ask
+        if bid is None:
+            return
+        bid = float(bid)
+        # Quotes wider than the buy spread cap are junk prints (28.51 against
+        # 30.99); keep them out of both the raise-cap and move-gate histories.
+        if ask is None:
+            self._bid_history.append((float(now), bid))
+            return
+        ask = float(ask)
+        if not self._spread_ok_for_buy(bid, ask):
+            return
+        self._bid_history.append((float(now), bid))
+        self._mid_history.append((float(now), (bid + ask) / 2.0))
 
     def _spread_ok_for_buy(self, bid: float, ask: float) -> bool:
         return self.buy_max_spread <= 0 or (ask - bid) <= self.buy_max_spread + 1e-9
@@ -770,6 +778,7 @@ class MarketMaker(ContractResolutionMixin, IbkrBotApp):
             return buy_qty, float(working)
         unconfirmed_rise = float(bid) - float(confirmed)
         if unconfirmed_rise <= 1e-9:
+            self._raise_cap_announced = False
             return buy_qty, buy_px
         tick = self._effective_min_tick()
         capped = max(tick, float(buy_px) - unconfirmed_rise)
@@ -777,15 +786,17 @@ class MarketMaker(ContractResolutionMixin, IbkrBotApp):
         capped = round(capped, 10)
         if working is not None and capped <= float(working) + 1e-9:
             capped = float(working)
-        self.logger.info(
-            "Buy raise capped at %.2f (wanted %.2f): bid %.2f above %.2f held for %.0fs [%s]",
-            capped,
-            buy_px,
-            bid,
-            confirmed,
-            self.buy_raise_confirm_seconds,
-            self._format_nbbo_for_log(),
-        )
+        if not self._raise_cap_announced:
+            self._raise_cap_announced = True
+            self.logger.info(
+                "Buy raise capped at %.2f (wanted %.2f): bid %.2f above %.2f held for %.0fs [%s]",
+                capped,
+                buy_px,
+                bid,
+                confirmed,
+                self.buy_raise_confirm_seconds,
+                self._format_nbbo_for_log(),
+            )
         return buy_qty, capped
 
     def _market_day(self, now: float) -> datetime.date:
