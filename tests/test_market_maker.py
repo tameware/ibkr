@@ -415,20 +415,20 @@ class TestMarketMakerCore(unittest.TestCase):
 
     # --- buy-side spread cap ---------------------------------------------------
 
-    def test_buy_max_spread_config(self):
-        self.assertAlmostEqual(self.mm.buy_max_spread, 0.0)
-        mm = MarketMaker({**self.base_config, "buy_max_spread": 0.60})
-        self.assertAlmostEqual(mm.buy_max_spread, 0.60)
+    def test_max_quote_spread_config(self):
+        self.assertAlmostEqual(self.mm.max_quote_spread, 0.0)
+        mm = MarketMaker({**self.base_config, "max_quote_spread": 0.60})
+        self.assertAlmostEqual(mm.max_quote_spread, 0.60)
         with self.assertRaises(ValueError):
-            MarketMaker({**self.base_config, "buy_max_spread": -0.1})
+            MarketMaker({**self.base_config, "max_quote_spread": -0.1})
 
     def test_spread_gate_blocks_buy_when_spread_exceeds_cap(self):
-        self.mm.buy_max_spread = 0.60
+        self.mm.max_quote_spread = 0.60
         self.mm.quote.bid, self.mm.quote.ask = 32.56, 34.00
         self.assertEqual(self.mm._gate_buy_on_spread(100, 32.60, now=1.0), (0, None))
 
     def test_spread_gate_pulls_working_buy_when_spread_widens(self):
-        self.mm.buy_max_spread = 0.60
+        self.mm.max_quote_spread = 0.60
         self.mm.quote.bid, self.mm.quote.ask = 32.56, 34.00
         self.mm.buy_order = LiveOrder(
             order_id=5, side="BUY", price=32.40, qty=100, status="Submitted"
@@ -436,20 +436,20 @@ class TestMarketMakerCore(unittest.TestCase):
         self.assertEqual(self.mm._gate_buy_on_spread(100, 32.40, now=1.0), (0, None))
 
     def test_spread_gate_passes_at_or_below_cap_and_when_disabled(self):
-        self.mm.buy_max_spread = 0.60
+        self.mm.max_quote_spread = 0.60
         self.mm.quote.bid, self.mm.quote.ask = 32.00, 32.60
         self.assertEqual(self.mm._gate_buy_on_spread(100, 32.05, now=1.0), (100, 32.05))
         self.mm.quote.bid, self.mm.quote.ask = 32.56, 34.00
-        self.mm.buy_max_spread = 0.0
+        self.mm.max_quote_spread = 0.0
         self.assertEqual(self.mm._gate_buy_on_spread(100, 32.60, now=1.0), (100, 32.60))
 
     def test_spread_gate_passes_through_cancel_requests(self):
-        self.mm.buy_max_spread = 0.60
+        self.mm.max_quote_spread = 0.60
         self.mm.quote.bid, self.mm.quote.ask = 32.56, 34.00
         self.assertEqual(self.mm._gate_buy_on_spread(0, None, now=1.0), (0, None))
 
     def test_spread_gate_logs_once_per_episode(self):
-        self.mm.buy_max_spread = 0.60
+        self.mm.max_quote_spread = 0.60
         self.mm.quote.bid, self.mm.quote.ask = 32.56, 34.00
         self.mm._gate_buy_on_spread(100, 32.60, now=1.0)
         self.mm._gate_buy_on_spread(100, 32.60, now=2.0)
@@ -463,9 +463,58 @@ class TestMarketMakerCore(unittest.TestCase):
         ]
         self.assertEqual(len(held), 2)
 
-    def test_move_gate_ignores_quotes_wider_than_buy_max_spread(self):
+    # --- sell-side junk-quote guard ---------------------------------------------
+    # 2026-12-23 13:08-14:19 ET: a flickering 26.00 bid (spread 3.83) flapped
+    # the PEG BEST protective limit between 29.1x and 27.92 ~40 times; 27.92 was
+    # 0.60 under the real bid and 1.93 under cost.
+
+    def _working_sell(self, px=29.14, qty=100):
+        self.mm.sell_order = LiveOrder(
+            order_id=7, side="SELL", price=px, qty=qty, status="Submitted",
+            remaining=qty, total_qty=qty,
+        )
+
+    def test_sell_spread_gate_keeps_working_limit_on_junk_quote(self):
+        self.mm.max_quote_spread = 2.00
+        self._working_sell(px=29.14)
+        self.mm.quote.bid, self.mm.quote.ask = 26.00, 29.83
+        self.assertEqual(self.mm._gate_sell_on_spread(100, 27.92), (100, 29.14))
+
+    def test_sell_spread_gate_holds_new_sell_on_junk_quote(self):
+        self.mm.max_quote_spread = 2.00
+        self.mm.quote.bid, self.mm.quote.ask = 26.00, 29.83
+        self.assertEqual(self.mm._gate_sell_on_spread(100, 27.92), (0, None))
+
+    def test_sell_spread_gate_passes_sane_quote_disabled_and_cancel(self):
+        self.mm.max_quote_spread = 2.00
+        self._working_sell(px=29.14)
+        self.mm.quote.bid, self.mm.quote.ask = 28.50, 29.76
+        self.assertEqual(self.mm._gate_sell_on_spread(100, 29.13), (100, 29.13))
+        self.mm.quote.bid, self.mm.quote.ask = 26.00, 29.83
+        self.mm.max_quote_spread = 0.0
+        self.assertEqual(self.mm._gate_sell_on_spread(100, 27.92), (100, 27.92))
+        self.mm.max_quote_spread = 2.00
+        self.assertEqual(self.mm._gate_sell_on_spread(0, None), (0, None))
+
+    def test_sell_spread_gate_logs_once_per_episode(self):
+        self.mm.max_quote_spread = 2.00
+        self._working_sell(px=29.14)
+        self.mm.quote.bid, self.mm.quote.ask = 26.00, 29.83
+        self.mm._gate_sell_on_spread(100, 27.92)
+        self.mm._gate_sell_on_spread(100, 27.92)
+        self.mm.quote.bid, self.mm.quote.ask = 28.50, 29.76
+        self.mm._gate_sell_on_spread(100, 29.13)
+        self.mm.quote.bid, self.mm.quote.ask = 26.00, 29.83
+        self.mm._gate_sell_on_spread(100, 27.92)
+        held = [
+            c for c in self.mm.logger.info.call_args_list
+            if c.args and "Sell limit held" in str(c.args[0])
+        ]
+        self.assertEqual(len(held), 2)
+
+    def test_move_gate_ignores_quotes_wider_than_max_quote_spread(self):
         """Overnight junk quotes (13.07 / 38.45) must not count as a move."""
-        self.mm.buy_max_spread = 0.60
+        self.mm.max_quote_spread = 0.60
         self.mm.buy_move_window_seconds = 3600.0
         self.mm._mid_history.clear()
         self._note_mid(0.0, 32.0, spread=0.40)
@@ -474,7 +523,7 @@ class TestMarketMakerCore(unittest.TestCase):
         self.assertAlmostEqual(self.mm._recent_move_pct(now=4000.0), 0.625)
 
     def test_move_gate_counts_all_quotes_when_spread_cap_disabled(self):
-        self.mm.buy_max_spread = 0.0
+        self.mm.max_quote_spread = 0.0
         self.mm.buy_move_window_seconds = 3600.0
         self.mm._mid_history.clear()
         self._note_mid(0.0, 25.76, spread=25.38)
@@ -927,11 +976,11 @@ class TestMarketMakerCore(unittest.TestCase):
             (100, 100.25),
         )
 
-    def test_bid_history_ignores_quotes_wider_than_buy_max_spread(self):
+    def test_bid_history_ignores_quotes_wider_than_max_quote_spread(self):
         """2026-12-15 16:00: one 28.51 bid against a 30.99 ask set the
         confirmed bid to 28.51 and pushed the buy to 28.56 while the real bid
         was 30.39. Junk quotes must not enter the raise-cap history."""
-        self.mm.buy_max_spread = 0.60
+        self.mm.max_quote_spread = 0.60
         self.mm._bid_history.clear()
         self.mm.quote.bid, self.mm.quote.ask = 30.40, 30.95
         self.mm._note_nbbo_ok(900.0)
@@ -942,7 +991,7 @@ class TestMarketMakerCore(unittest.TestCase):
         self.assertAlmostEqual(self.mm._confirmed_bid(now=1060.0), 30.39)
 
     def test_bid_history_keeps_all_quotes_when_spread_cap_disabled(self):
-        self.mm.buy_max_spread = 0.0
+        self.mm.max_quote_spread = 0.0
         self.mm._bid_history.clear()
         self.mm.quote.bid, self.mm.quote.ask = 30.40, 30.95
         self.mm._note_nbbo_ok(900.0)

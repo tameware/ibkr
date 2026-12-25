@@ -297,6 +297,8 @@ class MmPegBest(MarketMaker):
 
         if sellable > 0:
             limit = self._peg_sell_protective_limit(float(qb), float(qa))
+            sellable, limit = self._gate_sell_on_spread(sellable, limit)
+        if sellable > 0:
             self._quote_two_sided(sellable, limit, buy_qty, buy_px)
         else:
             self.place_or_replace_peg_sell(0, None)

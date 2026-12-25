@@ -383,7 +383,7 @@ class TestMmPegBest(unittest.TestCase):
         """2026-12-21 09:30 ET: 28.77 / 29.66. Step two ticks ahead of the
         bid for queue priority instead of holding the buy."""
         ts = 3_000_000.0
-        self.bot.buy_max_spread = 2.0
+        self.bot.max_quote_spread = 2.0
         self.bot.buy_improve_ticks = 2
         self.bot.buy_spread_fractions = (0.0, 0.0, 0.10)  # production pacing
         self._seed_pos(0, avg_cost=0.0)
@@ -400,11 +400,11 @@ class TestMmPegBest(unittest.TestCase):
         self.assertEqual(len(buys), 1)
         self.assertAlmostEqual(buys[0][0][2].lmtPrice, 28.79)
 
-    def test_wide_spread_holds_buy_but_still_places_peg_sell(self):
-        """2026-12-09: bid 32.41 / ask 33.49. A fill at bid+10c in that book
-        is someone unloading into an empty market; the PEG sell may rest."""
+    def test_junk_spread_holds_buy_and_new_peg_sell(self):
+        """A quote wider than max_quote_spread is junk: neither side can be
+        priced from it. Nothing is placed until the book is sane."""
         ts = 3_000_000.0
-        self.bot.buy_max_spread = 0.60
+        self.bot.max_quote_spread = 0.60
         self._seed_pos(100, avg_cost=47.0)
         self._set_nbbo(bid=47.00, ask=48.40, ts=ts)
         self.bot.isConnected = Mock(return_value=True)
@@ -413,9 +413,41 @@ class TestMmPegBest(unittest.TestCase):
         with patch("market_maker.time.time", return_value=ts):
             self.bot.maybe_manage_quotes(force=True)
 
-        self.assertEqual(len(self._peg_calls()), 1)
+        self.assertEqual(len(self._peg_calls()), 0)
         self.assertEqual(len(self._buy_calls()), 0)
         self.assertIsNone(self.bot.buy_order)
+        self.assertIsNone(self.bot.sell_order)
+
+    def test_junk_spread_leaves_working_peg_sell_limit_alone(self):
+        """2026-12-23: a flickering 26.00 bid (26.00/29.83) must not drag the
+        PEG BEST protective limit from 29.14 to 27.92."""
+        ts = 3_000_000.0
+        self.bot.max_quote_spread = 2.00
+        self._seed_pos(100, avg_cost=29.85)
+        self._set_nbbo(bid=28.50, ask=29.76, ts=ts)
+        self.bot.sell_order = LiveOrder(
+            order_id=60, side="SELL", price=29.14, qty=100, status="Submitted",
+            remaining=100, total_qty=100,
+        )
+        self.bot._note_working_sell_qty(60, 100, status="Submitted")
+        self.bot.isConnected = Mock(return_value=True)
+        self.bot.serverVersion = Mock(return_value=157)
+
+        self._set_nbbo(bid=26.00, ask=29.83, ts=ts + 10)
+        with patch("market_maker.time.time", return_value=ts + 10):
+            self.bot.maybe_manage_quotes(force=True)
+
+        self.assertEqual(len(self._peg_calls()), 0)
+        cancel_ids = [c.args[0] for c in self.bot.cancelOrder.call_args_list]
+        self.assertNotIn(60, cancel_ids)
+        self.assertAlmostEqual(self.bot.sell_order.price, 29.14)
+
+        # Book sane again: the limit follows the real mid as before.
+        self._set_nbbo(bid=28.55, ask=29.83, ts=ts + 20)
+        with patch("market_maker.time.time", return_value=ts + 20):
+            self.bot.maybe_manage_quotes(force=True)
+        self.assertEqual(len(self._peg_calls()), 1)
+        self.assertAlmostEqual(self._peg_calls()[0][0][2].lmtPrice, 29.20)
 
     def test_move_gate_holds_buy_but_still_places_peg_sell(self):
         ts = 3_000_000.0

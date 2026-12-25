@@ -304,9 +304,10 @@ class MarketMaker(ContractResolutionMixin, IbkrBotApp):
         # Buy-side spread cap: no buy while ask - bid exceeds this. A fill at
         # the bid of a wide, empty book is someone unloading into it. Quotes
         # wider than the cap are also kept out of the move-gate history.
-        self.buy_max_spread = float(config.get("buy_max_spread", 0.0))
-        if self.buy_max_spread < 0:
-            raise ValueError("buy_max_spread must be >= 0")
+        self.max_quote_spread = float(config.get("max_quote_spread", 0.0))
+        if self.max_quote_spread < 0:
+            raise ValueError("max_quote_spread must be >= 0")
+        self._sell_spread_gate_announced = False
         self._spread_gate_announced = False
         # Cancel working buys this long before the regular close: a DAY limit
         # resting at the bell is filled by the closing auction.
@@ -635,34 +636,73 @@ class MarketMaker(ContractResolutionMixin, IbkrBotApp):
             self._bid_history.append((float(now), bid))
             return
         ask = float(ask)
-        if not self._spread_ok_for_buy(bid, ask):
+        if not self._spread_ok_for_quoting(bid, ask):
             return
         self._bid_history.append((float(now), bid))
         self._mid_history.append((float(now), (bid + ask) / 2.0))
 
-    def _spread_ok_for_buy(self, bid: float, ask: float) -> bool:
-        return self.buy_max_spread <= 0 or (ask - bid) <= self.buy_max_spread + 1e-9
+    def _spread_ok_for_quoting(self, bid: float, ask: float) -> bool:
+        return self.max_quote_spread <= 0 or (ask - bid) <= self.max_quote_spread + 1e-9
 
     def _gate_buy_on_spread(
         self, buy_qty: int, buy_px: Optional[float], *, now: float
     ) -> Tuple[int, Optional[float]]:
-        """No buy (and pull a working one) while the spread exceeds ``buy_max_spread``."""
-        if buy_px is None or buy_qty <= 0 or self.buy_max_spread <= 0:
+        """No buy (and pull a working one) while the spread exceeds ``max_quote_spread``."""
+        if buy_px is None or buy_qty <= 0 or self.max_quote_spread <= 0:
             return buy_qty, buy_px
         with self.lock:
             bid, ask = self.quote.bid, self.quote.ask
-        if bid is None or ask is None or self._spread_ok_for_buy(float(bid), float(ask)):
+        if bid is None or ask is None or self._spread_ok_for_quoting(float(bid), float(ask)):
             self._spread_gate_announced = False
             return buy_qty, buy_px
         if not self._spread_gate_announced:
             self._spread_gate_announced = True
             self.logger.info(
-                "Buy held: spread %.2f exceeds buy_max_spread %.2f [%s]",
+                "Buy held: spread %.2f exceeds max_quote_spread %.2f [%s]",
                 float(ask) - float(bid),
-                self.buy_max_spread,
+                self.max_quote_spread,
                 self._format_nbbo_for_log(),
             )
         return 0, None
+
+    def _gate_sell_on_spread(
+        self, sell_qty: int, sell_px: Optional[float]
+    ) -> Tuple[int, Optional[float]]:
+        """Do not price a sell from a junk quote (spread > ``max_quote_spread``).
+
+        A working sell keeps its current limit; a new sell waits for a sane
+        book. Cancel requests pass through.
+        """
+        if sell_px is None or sell_qty <= 0 or self.max_quote_spread <= 0:
+            return sell_qty, sell_px
+        with self.lock:
+            bid, ask = self.quote.bid, self.quote.ask
+            working = self.sell_order.price if self.sell_order else None
+        if bid is None or ask is None or self._spread_ok_for_quoting(float(bid), float(ask)):
+            self._sell_spread_gate_announced = False
+            return sell_qty, sell_px
+        if not self._sell_spread_gate_announced:
+            self._sell_spread_gate_announced = True
+            if working is None:
+                self.logger.info(
+                    "Sell held: spread %.2f exceeds max_quote_spread %.2f [%s]",
+                    float(ask) - float(bid),
+                    self.max_quote_spread,
+                    self._format_nbbo_for_log(),
+                )
+            else:
+                self.logger.info(
+                    "Sell limit held at %.2f (wanted %.2f): spread %.2f exceeds "
+                    "max_quote_spread %.2f [%s]",
+                    float(working),
+                    float(sell_px),
+                    float(ask) - float(bid),
+                    self.max_quote_spread,
+                    self._format_nbbo_for_log(),
+                )
+        if working is None:
+            return 0, None
+        return sell_qty, float(working)
 
     def _seconds_until_close(self, *, now: float) -> float:
         """Seconds until ``market_close_hour`` today in the market timezone (negative after)."""
@@ -2192,6 +2232,9 @@ class MarketMaker(ContractResolutionMixin, IbkrBotApp):
         sell_qty = pipeline.sell_qty
         sell_px = pipeline.sell_px
         buy_qty, buy_px = self._gate_buy(buy_qty, buy_px, now=now)
+        sell_qty, sell_px = self._gate_sell_on_spread(
+            sell_qty, sell_px if sell_qty > 0 else None
+        )
 
         self.place_or_replace_buy(buy_qty, buy_px)
         self.place_or_replace_sell(sell_qty, sell_px if sell_qty > 0 else None)
