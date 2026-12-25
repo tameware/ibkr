@@ -43,7 +43,7 @@ from ibkr_app_support import (
     max_sell_shares,
     min_order_size_from_config,
     NbboThrottle,
-    price_move_exceeds_one_tick,
+    price_move_exceeds_ticks,
     trading_account_from_config,
     open_order_belongs_to_client,
     order_status_clients_match,
@@ -318,6 +318,10 @@ class MarketMaker(ContractResolutionMixin, IbkrBotApp):
             raise ValueError("max_quote_spread must be >= 0")
         self._sell_spread_gate_announced = False
         self._spread_gate_announced = False
+        # Skip lowering a working buy by at most this many ticks (0 = send all).
+        self.buy_lower_deadband_ticks = int(config.get("buy_lower_deadband_ticks", 0))
+        if self.buy_lower_deadband_ticks < 0:
+            raise ValueError("buy_lower_deadband_ticks must be >= 0")
         # Cancel working buys this long before the regular close: a DAY limit
         # resting at the bell is filled by the closing auction.
         self.cancel_buys_before_close_seconds = float(
@@ -1832,8 +1836,21 @@ class MarketMaker(ContractResolutionMixin, IbkrBotApp):
         return True
 
     def _prices_match_for_replace(self, live: LiveOrder, px: float) -> bool:
-        """True when ``px`` is close enough to ``live.price`` to skip replace."""
-        return abs(live.price - px) <= 1e-9
+        """True when ``px`` is close enough to ``live.price`` to skip replace.
+
+        Same tick: no replace (also absorbs float noise). Buys additionally
+        skip a *lowering* of at most ``buy_lower_deadband_ticks``: skew and
+        spread jitter nudge the buy down a tick at a time, each nudge is a
+        modification at IB for no benefit. Raises always go through so the
+        tick ladder can follow a competing bid.
+        """
+        tick = self._effective_min_tick()
+        diff_ticks = round(float(px) / tick) - round(float(live.price) / tick)
+        if diff_ticks == 0:
+            return True
+        if live.side == "BUY" and diff_ticks < 0:
+            return -diff_ticks <= self.buy_lower_deadband_ticks
+        return False
 
     def cancel_live_order(self, live: Optional[LiveOrder]):
         """Cancel a tracked working order and clear local state."""
@@ -2030,9 +2047,11 @@ class MarketMaker(ContractResolutionMixin, IbkrBotApp):
                     px,
                     self._format_nbbo_for_log(),
                 )
-        elif price_move_exceeds_one_tick(
-            prior.price, px, min_tick=self._effective_min_tick()
+        elif price_move_exceeds_ticks(
+            prior.price, px, min_tick=self._effective_min_tick(), ticks=0
         ):
+            # Every modification sent to IB is logged; silent one-tick
+            # modifies hid dead-order (103) episodes for months.
             self.logger.info(
                 "Order price change id=%s side=%s qty=%s px %.2f->%.2f [%s]",
                 oid,

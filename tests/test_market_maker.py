@@ -2221,8 +2221,9 @@ class TestMarketMakerCore(unittest.TestCase):
         self.assertEqual(oids, [500, 500])
         self.mm.cancelOrder.assert_not_called()
 
-    def test_place_or_replace_suppresses_one_tick_price_change_log(self):
-        """Single min-tick moves must not emit Order price change (float-safe)."""
+    def test_place_or_replace_logs_every_sent_one_tick_modification(self):
+        """Every modification sent to IB is logged, one-tick moves included.
+        Dec 2026: silent one-tick modifies hid the phantom-buy bug for months."""
         self.mm.next_order_id = 1
         self.mm.quote.bid = 45.01
         self.mm.quote.ask = 46.00
@@ -2233,7 +2234,60 @@ class TestMarketMakerCore(unittest.TestCase):
         price_change_msgs = [
             c for c in info.call_args_list if c[0] and "Order price change" in c[0][0]
         ]
-        self.assertEqual(price_change_msgs, [])
+        self.assertEqual(len(price_change_msgs), 2)
+        self.assertEqual(self.mm.placeOrder.call_count, 3)
+
+    def test_place_or_replace_float_noise_is_neither_sent_nor_logged(self):
+        self.mm.next_order_id = 1
+        self.mm.place_or_replace_buy(100, 45.01)
+        with patch.object(self.mm.logger, "info") as info:
+            self.mm.place_or_replace_buy(100, 45.01 + 1e-7)
+        self.assertEqual(self.mm.placeOrder.call_count, 1)
+        self.assertFalse(
+            any(c[0] and "Order price change" in c[0][0] for c in info.call_args_list)
+        )
+
+    # --- lower-only buy deadband ---------------------------------------------
+
+    def test_buy_lower_deadband_config(self):
+        self.assertEqual(self.mm.buy_lower_deadband_ticks, 0)
+        mm = MarketMaker({**self.base_config, "buy_lower_deadband_ticks": 1})
+        self.assertEqual(mm.buy_lower_deadband_ticks, 1)
+        with self.assertRaises(ValueError):
+            MarketMaker({**self.base_config, "buy_lower_deadband_ticks": -1})
+
+    def test_buy_lower_deadband_skips_small_lowering_keeps_raises(self):
+        self.mm.buy_lower_deadband_ticks = 1
+        self.mm.next_order_id = 1
+        self.mm.place_or_replace_buy(100, 28.45)
+        self.assertEqual(self.mm.placeOrder.call_count, 1)
+        # One tick lower: inside the deadband, nothing sent, price unchanged.
+        self.mm.place_or_replace_buy(100, 28.44)
+        self.assertEqual(self.mm.placeOrder.call_count, 1)
+        self.assertAlmostEqual(self.mm.buy_order.price, 28.45)
+        # One tick higher: a raise is never absorbed (tick ladder).
+        self.mm.place_or_replace_buy(100, 28.46)
+        self.assertEqual(self.mm.placeOrder.call_count, 2)
+        self.assertAlmostEqual(self.mm.buy_order.price, 28.46)
+        # Two ticks lower: beyond the deadband, sent.
+        self.mm.place_or_replace_buy(100, 28.44)
+        self.assertEqual(self.mm.placeOrder.call_count, 3)
+        self.assertAlmostEqual(self.mm.buy_order.price, 28.44)
+
+    def test_buy_lower_deadband_zero_sends_every_tick(self):
+        self.mm.buy_lower_deadband_ticks = 0
+        self.mm.next_order_id = 1
+        self.mm.place_or_replace_buy(100, 28.45)
+        self.mm.place_or_replace_buy(100, 28.44)
+        self.assertEqual(self.mm.placeOrder.call_count, 2)
+
+    def test_buy_lower_deadband_does_not_apply_to_sells(self):
+        self.mm.buy_lower_deadband_ticks = 1
+        self.mm.next_order_id = 1
+        self._seed_pos(100)
+        self.mm.place_or_replace_sell(100, 29.10)
+        self.mm.place_or_replace_sell(100, 29.11)
+        self.assertEqual(self.mm.placeOrder.call_count, 2)
 
     def test_place_or_replace_logs_multi_tick_price_change(self):
         self.mm.next_order_id = 1

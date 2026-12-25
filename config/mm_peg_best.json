@@ -33,6 +33,8 @@
     "//": "Place or raise a buy only after this many valid NBBO updates within the window; one snapshot after a dead feed is not a market. Lowering/cancelling is never gated. 0 disables.",
     "max_quote_spread": 2.00,
     "//": "Junk-quote filter, not a trading cap: while ask - bid exceeds this, no buy is placed, a working sell keeps its limit (no new sell is placed), and the quote is excluded from the move-gate and raise-cap histories (28.51/30.99, 26.00/29.83). Wide-but-real spreads are bid via buy_improve_ticks below. 0 disables (and disables the junk filters).",
+    "buy_lower_deadband_ticks": 1,
+    "//": "Do not modify a working buy just to lower it by this many ticks or fewer (skew/spread jitter). Raises always go through. Every modification that is sent is logged.",
     "buy_improve_ticks": 2,
     "//": "Post the buy this many ticks above the best bid for queue priority (capped at mid - required edge, so tight books fall back to joining the bid). A bid that joins ours is not re-stepped; one that steps ahead is followed subject to buy_raise_confirm_seconds. 0 disables.",
     "cancel_buys_before_close_seconds": 300,
