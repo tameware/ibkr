@@ -627,6 +627,80 @@ class TestMarketMakerCore(unittest.TestCase):
             self.mm._gate_buy_on_recent_move(0, None, now=4000.0), (0, None)
         )
 
+    # --- move-gate hysteresis -------------------------------------------------
+    # 2026-12-22: the 2h move oscillated around 1.50%; the gate cancelled and
+    # re-placed 14 buys, several living 10-70s. Once tripped it must stay shut
+    # until the move is clearly back inside.
+
+    def test_move_rearm_config_defaults_to_trip_level_and_validates(self):
+        mm = MarketMaker({**self.base_config, "buy_max_move_pct": 1.5})
+        self.assertAlmostEqual(mm.buy_move_rearm_pct, 1.5)
+        mm = MarketMaker(
+            {**self.base_config, "buy_max_move_pct": 1.5, "buy_move_rearm_pct": 1.0}
+        )
+        self.assertAlmostEqual(mm.buy_move_rearm_pct, 1.0)
+        with self.assertRaises(ValueError):
+            MarketMaker(
+                {**self.base_config, "buy_max_move_pct": 1.5, "buy_move_rearm_pct": 1.6}
+            )
+        with self.assertRaises(ValueError):
+            MarketMaker(
+                {**self.base_config, "buy_max_move_pct": 1.5, "buy_move_rearm_pct": 0}
+            )
+        # Gate disabled: rearm is irrelevant, any value accepted.
+        MarketMaker({**self.base_config, "buy_max_move_pct": 0, "buy_move_rearm_pct": 3})
+
+    def _trip_then_move_to(self, pct: float, *, now: float) -> None:
+        self._note_mid(now - 10.0, 100.0 * (1 + pct / 100.0))
+
+    def test_move_gate_stays_shut_until_move_back_within_rearm(self):
+        self._arm_move_gate(100.0, 102.0)
+        self.mm.buy_move_rearm_pct = 1.0
+        self.assertEqual(self.mm._gate_buy_on_recent_move(100, 101.8, now=4000.0), (0, None))
+        # 1.3%: inside the trip level but not yet back within re-arm -> still shut.
+        self._trip_then_move_to(1.3, now=4100.0)
+        self.assertEqual(self.mm._gate_buy_on_recent_move(100, 101.1, now=4100.0), (0, None))
+        # 0.9%: re-armed, buy passes.
+        self._trip_then_move_to(0.9, now=4200.0)
+        self.assertEqual(self.mm._gate_buy_on_recent_move(100, 100.7, now=4200.0), (100, 100.7))
+        # 1.3% again: open gate, under the trip level -> passes.
+        self._trip_then_move_to(1.3, now=4300.0)
+        self.assertEqual(self.mm._gate_buy_on_recent_move(100, 101.1, now=4300.0), (100, 101.1))
+        # 1.6%: trips again.
+        self._trip_then_move_to(1.6, now=4400.0)
+        self.assertEqual(self.mm._gate_buy_on_recent_move(100, 101.4, now=4400.0), (0, None))
+
+    def test_move_gate_without_hysteresis_reopens_at_trip_level(self):
+        self._arm_move_gate(100.0, 102.0)
+        self.mm.buy_move_rearm_pct = 1.5
+        self.mm._gate_buy_on_recent_move(100, 101.8, now=4000.0)
+        self._trip_then_move_to(1.3, now=4100.0)
+        self.assertEqual(self.mm._gate_buy_on_recent_move(100, 101.1, now=4100.0), (100, 101.1))
+
+    def test_move_gate_rearm_applies_to_slides_too(self):
+        self._arm_move_gate(100.0, 98.0)
+        self.mm.buy_move_rearm_pct = 1.0
+        self.mm._gate_buy_on_recent_move(100, 97.8, now=4000.0)
+        self._trip_then_move_to(-1.3, now=4100.0)
+        self.assertEqual(self.mm._gate_buy_on_recent_move(100, 98.5, now=4100.0), (0, None))
+        self._trip_then_move_to(-0.9, now=4200.0)
+        self.assertEqual(self.mm._gate_buy_on_recent_move(100, 98.9, now=4200.0), (100, 98.9))
+
+    def test_move_gate_logs_rearm_once(self):
+        self._arm_move_gate(100.0, 102.0)
+        self.mm.buy_move_rearm_pct = 1.0
+        self.mm._gate_buy_on_recent_move(100, 101.8, now=4000.0)
+        self._trip_then_move_to(1.3, now=4100.0)
+        self.mm._gate_buy_on_recent_move(100, 101.1, now=4100.0)
+        self._trip_then_move_to(0.9, now=4200.0)
+        self.mm._gate_buy_on_recent_move(100, 100.7, now=4200.0)
+        self.mm._gate_buy_on_recent_move(100, 100.7, now=4210.0)
+        rearmed = [
+            c for c in self.mm.logger.info.call_args_list
+            if c.args and "re-armed" in str(c.args[0])
+        ]
+        self.assertEqual(len(rearmed), 1)
+
     def test_move_gate_logs_once_per_episode(self):
         self._arm_move_gate(100.0, 102.0)
         self.mm._gate_buy_on_recent_move(100, 101.80, now=4000.0)

@@ -299,6 +299,15 @@ class MarketMaker(ContractResolutionMixin, IbkrBotApp):
         )
         if self.buy_move_window_seconds <= 0:
             raise ValueError("buy_move_window_seconds must be > 0")
+        # Hysteresis: once tripped, the move gate stays shut until |move| is
+        # back within this (default: the trip level, i.e. no hysteresis).
+        self.buy_move_rearm_pct = float(
+            config.get("buy_move_rearm_pct", self.buy_max_move_pct)
+        )
+        if self.buy_max_move_pct > 0 and not (
+            0 < self.buy_move_rearm_pct <= self.buy_max_move_pct + 1e-12
+        ):
+            raise ValueError("buy_move_rearm_pct must be in (0, buy_max_move_pct]")
         self._mid_history: Deque[Tuple[float, float]] = deque(maxlen=8192)
         self._move_gate_announced = False
         # Buy-side spread cap: no buy while ask - bid exceeds this. A fill at
@@ -760,13 +769,27 @@ class MarketMaker(ContractResolutionMixin, IbkrBotApp):
         self, buy_qty: int, buy_px: Optional[float], *, now: float
     ) -> Tuple[int, Optional[float]]:
         """No buy (and pull a working one) while the mid has moved more than
-        ``buy_max_move_pct`` over the window."""
+        ``buy_max_move_pct`` over the window.
+
+        Once tripped, stays shut until |move| is back within
+        ``buy_move_rearm_pct`` so a move hovering at the limit does not
+        place and cancel the buy every cycle.
+        """
         if buy_px is None or buy_qty <= 0 or self.buy_max_move_pct <= 0:
             return buy_qty, buy_px
         with self.lock:
             move = self._recent_move_pct(now=now)
-        if move is None or abs(move) <= self.buy_max_move_pct:
-            self._move_gate_announced = False
+        tripped = self._move_gate_announced
+        limit = self.buy_move_rearm_pct if tripped else self.buy_max_move_pct
+        if move is None or abs(move) <= limit:
+            if tripped:
+                self._move_gate_announced = False
+                self.logger.info(
+                    "Buy move gate re-armed: mid move %+.2f%% back within %.2f%% [%s]",
+                    move if move is not None else 0.0,
+                    self.buy_move_rearm_pct,
+                    self._format_nbbo_for_log(),
+                )
             return buy_qty, buy_px
         if not self._move_gate_announced:
             self._move_gate_announced = True

@@ -39,6 +39,8 @@
     "//": "Pull any working buy this long before market_close_hour: a DAY limit resting at the bell is filled by the closing auction (2026-12-09). 0 disables.",
     "buy_max_move_pct": 1.5,
     "buy_move_window_seconds": 7200,
+    "buy_move_rearm_pct": 1.0,
+    "//": "Hysteresis for the move gate: once tripped at buy_max_move_pct it stays shut until the move is back within this. Dec 22 the move hovered at 1.5% and the gate placed/cancelled 14 buys in a session. Default = buy_max_move_pct (no hysteresis).",
     "//": "Step aside on the buy (and pull a working one) while |mid now - mid at window start| exceeds this percent. Joining the bid at the top of a rally or mid-slide is where losing fills come from. 0 disables; passes when history is shorter than the window.",
     "buy_pause_after_loss": "session",
     "//": "After a position cycle closes at a realized loss, quote no buy (and cancel any working buy) for the rest of the market-tz day ('session'), or for N seconds (number). 0 disables. A loss is evidence the day is going against us.",
