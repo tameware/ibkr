@@ -163,10 +163,18 @@ class MarketMaker(ContractResolutionMixin, IbkrBotApp):
     _TERMINAL_ORDER_STATUSES: FrozenSet[str] = frozenset(
         {"Filled", "Cancelled", "ApiCancelled", "Inactive"}
     )
+    # Terminal regardless of ``remaining`` (IB reports the unfilled qty there).
+    _IB_CANCELLED_ORDER_STATUSES: FrozenSet[str] = frozenset(
+        {"Cancelled", "ApiCancelled", "Inactive"}
+    )
     # Do not send cancelOrder for these (avoids IB error 10148).
     _NON_CANCELLABLE_ORDER_STATUSES: FrozenSet[str] = _TERMINAL_ORDER_STATUSES | frozenset(
         {"PendingCancel"}
     )
+    # IB errors that mean the order id is no longer live: 103 Duplicate order
+    # id (modify of a dead id), 201 Order rejected, 202 Order Canceled,
+    # 10147 cancel target not found.
+    _ORDER_DEAD_ERROR_CODES: FrozenSet[int] = frozenset({103, 201, 202, 10147})
 
     def __init__(self, config: Dict[str, Any]):
         """Initialize :class:`MarketMaker`."""
@@ -1300,6 +1308,7 @@ class MarketMaker(ContractResolutionMixin, IbkrBotApp):
         """IB callback: track fills and trigger resync on terminal status."""
         if not order_status_clients_match(clientId, self.client_id):
             return
+        ib_cancelled = False
         with self.lock:
             target = None
             if self.buy_order and self.buy_order.order_id == orderId:
@@ -1323,9 +1332,13 @@ class MarketMaker(ContractResolutionMixin, IbkrBotApp):
                 else:
                     target.remaining = int(remaining)
 
-                if status in self._TERMINAL_ORDER_STATUSES and int(
-                    remaining
-                ) == 0:
+                # A cancel/inactive status is terminal whatever ``remaining``
+                # says (IB reports the unfilled qty, not 0). Our own cancels
+                # clear tracking first, so reaching here means IB killed it.
+                ib_cancelled = status in self._IB_CANCELLED_ORDER_STATUSES
+                if ib_cancelled or (
+                    status in self._TERMINAL_ORDER_STATUSES and int(remaining) == 0
+                ):
                     if target.side == "BUY":
                         self.buy_order = None
                     elif target.side == "SELL":
@@ -1333,6 +1346,18 @@ class MarketMaker(ContractResolutionMixin, IbkrBotApp):
                     self._drop_working_sell(orderId)
                 elif target.side == "SELL":
                     self._note_working_sell_qty(orderId, target.qty, status=status)
+
+        if target is not None and ib_cancelled:
+            self.logger.warning(
+                "Order %s by IB id=%s side=%s px=%.2f remaining=%s; dropped from "
+                "tracking, will re-quote [%s]",
+                status,
+                orderId,
+                target.side,
+                float(target.price),
+                int(remaining),
+                self._format_nbbo_for_log(),
+            )
 
         if status == "Filled":
             self.logger.info(
@@ -1350,6 +1375,56 @@ class MarketMaker(ContractResolutionMixin, IbkrBotApp):
                 remaining,
                 float(avgFillPrice or 0.0),
             )
+
+    def error(
+        self,
+        reqId: Any,
+        errorTime: Any,
+        errorCode: Any,
+        errorString: Any,
+        advancedOrderReject: str = "",
+    ) -> None:
+        """IB callback: log, then drop a tracked order IB reports as dead."""
+        super().error(reqId, errorTime, errorCode, errorString, advancedOrderReject)
+        self._drop_tracked_order_on_dead_error(reqId, errorCode, errorString)
+
+    def _drop_tracked_order_on_dead_error(
+        self, req_id: Any, error_code: Any, error_string: Any
+    ) -> None:
+        """Forget a tracked order whose id IB says is not live, so it is re-quoted.
+
+        Without this a buy IB cancelled (202 is suppressed by config) stays
+        tracked, every modify draws 103 Duplicate order id, and the bot sits
+        with no bid in the market believing it has one.
+        """
+        try:
+            code = int(error_code)
+            oid = int(req_id)
+        except (TypeError, ValueError):
+            return
+        if code not in self._ORDER_DEAD_ERROR_CODES:
+            return
+        with self.lock:
+            if self.buy_order is not None and self.buy_order.order_id == oid:
+                dead = self.buy_order
+                self.buy_order = None
+            elif self.sell_order is not None and self.sell_order.order_id == oid:
+                dead = self.sell_order
+                self.sell_order = None
+                self._drop_working_sell(oid)
+            else:
+                return
+        self.logger.warning(
+            "Tracked %s id=%s px=%.2f qty=%s is not live at IB (error %s: %s); "
+            "dropped from tracking, will re-quote [%s]",
+            dead.side,
+            oid,
+            float(dead.price),
+            dead.qty,
+            code,
+            str(error_string or "").strip(),
+            self._format_nbbo_for_log(),
+        )
 
     def execDetails(self, reqId, contract, execution):
         """IB callback: apply fills to the position ledger."""

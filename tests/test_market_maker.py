@@ -2216,6 +2216,109 @@ class TestMarketMakerCore(unittest.TestCase):
         )
         self.assertIsNone(self.mm.buy_order)
 
+    # --- IB-side cancels must not leave a phantom tracked order -------------
+    # Dec 2026: IB cancelled resting buys (202 suppressed); orderStatus
+    # Cancelled arrived with remaining=100, the bot kept modifying a dead id
+    # (103 Duplicate order id) for up to 1h48m with no bid in the market.
+
+    def _track_buy(self, oid=10, px=28.45, qty=100):
+        self.mm.buy_order = LiveOrder(
+            order_id=oid, side="BUY", price=px, qty=qty,
+            status="Submitted", remaining=qty,
+        )
+
+    def _track_sell(self, oid=11, px=29.10, qty=100):
+        self.mm.sell_order = LiveOrder(
+            order_id=oid, side="SELL", price=px, qty=qty,
+            status="Submitted", remaining=qty, total_qty=qty,
+        )
+        self.mm._note_working_sell_qty(oid, qty, status="Submitted")
+
+    def _status(self, oid, status, remaining):
+        self.mm.orderStatus(
+            oid, status, 0, remaining, 0.0, 0, 0, 0.0, self.mm.client_id, "", 0.0
+        )
+
+    def _ib_error(self, oid, code, text=""):
+        self.mm.error(oid, 0, code, text, "")
+
+    def _log_lines(self, level):
+        return [c.args[0] % c.args[1:] for c in getattr(self.mm.logger, level).call_args_list]
+
+    def test_order_status_cancelled_with_remaining_clears_buy(self):
+        self._track_buy()
+        self._status(10, "Cancelled", remaining=100)
+        self.assertIsNone(self.mm.buy_order)
+
+    def test_order_status_api_cancelled_and_inactive_clear_tracked_orders(self):
+        self._track_buy(oid=10)
+        self._status(10, "ApiCancelled", remaining=100)
+        self.assertIsNone(self.mm.buy_order)
+        self._track_sell(oid=11)
+        self._status(11, "Inactive", remaining=100)
+        self.assertIsNone(self.mm.sell_order)
+        self.assertEqual(self.mm._other_working_sell_exposure(), 0)
+
+    def test_order_status_ib_cancel_of_tracked_order_is_logged(self):
+        self._track_buy(oid=10, px=28.45)
+        self._status(10, "Cancelled", remaining=100)
+        lines = [l for l in self._log_lines("warning") if "id=10" in l]
+        self.assertEqual(len(lines), 1)
+        self.assertIn("Cancelled", lines[0])
+        self.assertIn("BUY", lines[0])
+
+    def test_order_status_cancelled_for_untracked_order_is_quiet(self):
+        self._status(99, "Cancelled", remaining=100)
+        self.assertFalse(any("id=99" in l for l in self._log_lines("warning")))
+
+    def test_order_status_submitted_keeps_buy(self):
+        self._track_buy()
+        self._status(10, "Submitted", remaining=100)
+        self.assertIsNotNone(self.mm.buy_order)
+
+    def test_error_103_duplicate_order_id_drops_tracked_buy(self):
+        self._track_buy(oid=1108)
+        self._ib_error(1108, 103, "Duplicate order id: 1108")
+        self.assertIsNone(self.mm.buy_order)
+        lines = [l for l in self._log_lines("warning") if "id=1108" in l and "103" in l]
+        self.assertEqual(len(lines), 1)
+
+    def test_error_10147_not_found_drops_tracked_sell(self):
+        self._track_sell(oid=1161)
+        self._ib_error(1161, 10147, "OrderId 1161 that needs to be cancelled is not found.")
+        self.assertIsNone(self.mm.sell_order)
+        self.assertEqual(self.mm._other_working_sell_exposure(), 0)
+
+    def test_error_201_rejected_drops_tracked_buy(self):
+        self._track_buy(oid=1157)
+        self._ib_error(
+            1157, 201,
+            "Order rejected - reason:Order has been cancelled already, too late to replace",
+        )
+        self.assertIsNone(self.mm.buy_order)
+
+    def test_error_202_ib_cancel_drops_tracked_buy_and_logs_reason(self):
+        self._track_buy(oid=1172)
+        self._ib_error(1172, 202, "Order Canceled - reason:Some IB reason")
+        self.assertIsNone(self.mm.buy_order)
+        lines = [l for l in self._log_lines("warning") if "id=1172" in l]
+        self.assertEqual(len(lines), 1)
+        self.assertIn("Some IB reason", lines[0])
+
+    def test_error_202_for_our_own_cancel_is_quiet(self):
+        # cancel_live_order clears tracking before IB echoes 202.
+        self._ib_error(1172, 202, "Order Canceled - reason:")
+        self.assertFalse(any("id=1172" in l for l in self._log_lines("warning")))
+
+    def test_error_for_other_req_id_or_code_keeps_tracked_orders(self):
+        self._track_buy(oid=10)
+        self._track_sell(oid=11)
+        self._ib_error(10, 399, "Order Message: Warning: your order will not be placed at the exchange until...")
+        self._ib_error(12, 103, "Duplicate order id: 12")
+        self._ib_error(-1, 2104, "Market data farm connection is OK")
+        self.assertIsNotNone(self.mm.buy_order)
+        self.assertIsNotNone(self.mm.sell_order)
+
     def test_maybe_manage_quotes_skips_when_disconnected(self):
         self.mm.connected_flag = False
         self.mm.open_orders_snapshot_done = True
